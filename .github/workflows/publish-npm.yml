@@ -1,0 +1,105 @@
+name: Publish to npm
+
+# Publishes @holtjs/video to npm via trusted publishing (OIDC): no npm token anywhere.
+# Protected by GitHub Environment `npm` (restricted to `main` branch only).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (semver, e.g. 0.1.0; prereleases publish to dist-tag next)"
+        required: true
+        type: string
+
+concurrency:
+  group: publish-npm-video
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+  NPM_VERSION: 11.21.2
+  REPOSITORY_URL: git+https://github.com/botiverse-play/video.git
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check ref and version input
+        run: |
+          set -eu
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::publish from main only (this run is on $GITHUB_REF)"; exit 1
+          fi
+          printf %s "$VERSION" | grep -Eqx \
+            '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?' \
+            || { echo "::error::version is not semver (MAJOR.MINOR.PATCH[-PRERELEASE])"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Install npm
+        run: |
+          set -eu
+          npm install -g --ignore-scripts --no-audit --no-fund "npm@$NPM_VERSION"
+          test "$(npm --version)" = "$NPM_VERSION"
+      - name: Install, typecheck, test and size
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run typecheck
+          pnpm run test
+          pnpm run size
+      - name: Build and verify publishable package (.pack)
+        run: |
+          set -eu
+          node scripts/pack.mjs
+          node -e '
+            const fs = require("fs"), p = ".pack/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            if (pkg.name !== "@holtjs/video") { console.error(`::error::${p} is ${pkg.name}`); process.exit(1); }
+            delete pkg.private;
+            pkg.version = process.env.VERSION;
+            pkg.repository = { type: "git", url: process.env.REPOSITORY_URL };
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");'
+          cat .pack/package.json
+          (cd .pack && npm pack --dry-run)
+          test ! -e .pack/.npmrc || { echo "::error::the package has an .npmrc"; exit 1; }
+          node -e '
+            const pkg = JSON.parse(require("fs").readFileSync(".pack/package.json", "utf8"));
+            const e = process.env, bad = [];
+            if (pkg.name !== "@holtjs/video") bad.push(`name is ${pkg.name}`);
+            if (pkg.version !== e.VERSION) bad.push(`version is ${pkg.version}`);
+            if ("private" in pkg) bad.push("private is set");
+            if (pkg.repository?.url !== e.REPOSITORY_URL) bad.push(`repository.url is ${pkg.repository?.url}`);
+            for (const k of ["publishConfig", "scripts"]) if (k in pkg) bad.push(`${k} is set`);
+            if (bad.length) { console.error("::error::" + bad.join("; ")); process.exit(1); }'
+      - name: npm publish
+        working-directory: .pack
+        env:
+          NPM_CONFIG_PROVENANCE: "false"
+        run: |
+          set -eu
+          case "$VERSION" in *-*) tag=next ;; *) tag=latest ;; esac
+          npm publish --access public --ignore-scripts --tag "$tag"
+          echo "published @holtjs/video@$VERSION (dist-tag $tag)"
+          for _ in 1 2 3 4 5 6; do
+            got=$(npm view "@holtjs/video@$VERSION" version 2>/dev/null || true)
+            [ "$got" = "$VERSION" ] && break
+            sleep 5
+          done
+          npm view "@holtjs/video@$VERSION" name version dist-tags dist.tarball dist.integrity repository.url || true
+          echo "### Published @holtjs/video@$VERSION (dist-tag $tag)" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,383 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { decodeWavMonoPcm, type EvidenceWord } from '@holtjs/stage/subtitles';
+import type { VoiceProfileSpec } from './manifest.ts';
+
+export interface TtsSynthesizeRequest {
+  readonly shotId: string;
+  readonly speechText: string;
+  readonly profile: VoiceProfileSpec;
+  readonly outputPath: string;
+  readonly ffmpegPath?: string;
+  readonly ffprobePath?: string;
+}
+
+export interface TtsSynthesizeResult {
+  readonly audioPath: string;
+  readonly durationSec: number;
+  readonly format: 'wav' | 'mp3';
+  readonly nativeWords?: readonly EvidenceWord[];
+}
+
+export interface TtsProviderAdapter {
+  readonly id: string;
+  synthesize(request: TtsSynthesizeRequest): Promise<TtsSynthesizeResult>;
+}
+
+export interface WordAlignerInput {
+  readonly shotId: string;
+  readonly audioPath: string;
+  readonly speechText: string;
+  readonly durationSec: number;
+  readonly nativeWords?: readonly EvidenceWord[];
+}
+
+export interface WordAlignerAdapter {
+  readonly id: string;
+  align(input: WordAlignerInput): Promise<readonly EvidenceWord[]>;
+}
+
+export interface JsonRestTtsParsedResponse {
+  readonly audioBytes: Uint8Array;
+  readonly sourceFormat?: 'wav' | 'mp3';
+  readonly nativeWords?: readonly EvidenceWord[];
+}
+
+export interface JsonRestTtsAdapterConfig {
+  /** Stable adapter identifier included in content-addressed cache keys (e.g. `'rest-tts-v1'`). */
+  readonly id: string;
+  /** HTTPS endpoint URL. */
+  readonly endpoint: string;
+  /** Bearer token or dynamic token resolver (never logged or persisted to disk). */
+  readonly token: string | (() => string | Promise<string>);
+  /** Exact JSON body key for input text (`default = 'text'`). */
+  readonly textField?: string;
+  /**
+   * Exact JSON body key for voice selection (REQUIRED — prevents silent fallback bugs
+   * caused by guessing `'voice'` vs `'voice_id'`).
+   */
+  readonly voiceField: string;
+  /** Optional JSON body key for speech rate multiplier (e.g. `'speed'`). */
+  readonly speedField?: string;
+  /** Additional static JSON fields merged into each request payload. */
+  readonly extraBody?: Readonly<Record<string, unknown>>;
+  /** Additional HTTP headers. */
+  readonly headers?: Readonly<Record<string, string>>;
+  /** Convert output to MP3 (`libmp3lame`) when the endpoint returns uncompressed WAV (`default = false`). */
+  readonly transcodeWavToMp3?: boolean;
+  /** Maximum retry attempts on transient 5xx / network errors (`default = 3`). */
+  readonly maxRetries?: number;
+  /** Custom response parser for endpoints returning JSON envelopes (hex/base64 audio + word timestamps). */
+  readonly parseResponse?: (response: Response) => Promise<JsonRestTtsParsedResponse>;
+}
+
+function detectAudioFormat(bytes: Uint8Array): 'wav' | 'mp3' | null {
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46
+  ) {
+    return 'wav';
+  }
+  if (
+    bytes.length >= 4 &&
+    ((bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) || // 'ID3'
+      (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)) // MPEG frame sync
+  ) {
+    return 'mp3';
+  }
+  return null;
+}
+
+export function measureAudioFileDurationSec(
+  audioPath: string,
+  ffprobePath = 'ffprobe',
+): number {
+  const bytes = fs.readFileSync(audioPath);
+  if (detectAudioFormat(bytes) === 'wav') {
+    const { pcm, sampleRate } = decodeWavMonoPcm(bytes);
+    return +(pcm.length / sampleRate).toFixed(4);
+  }
+  const out = execFileSync(ffprobePath, [
+    '-v',
+    'error',
+    '-show_entries',
+    'format=duration',
+    '-of',
+    'default=nw=1:nk=1',
+    audioPath,
+  ])
+    .toString()
+    .trim();
+  const dur = Number(out);
+  if (!Number.isFinite(dur) || dur <= 0) {
+    throw new Error(`Invalid audio duration "${out}" measured on ${audioPath}`);
+  }
+  return +dur.toFixed(4);
+}
+
+/**
+ * Create a schema-locked JSON REST TTS adapter with mandatory `voiceField` declaration,
+ * binary/JSON audio validation, transient retry, and optional WAV->MP3 transcoding.
+ */
+export function createJsonRestTtsAdapter(
+  config: JsonRestTtsAdapterConfig,
+): TtsProviderAdapter {
+  if (!config.voiceField || !config.voiceField.trim()) {
+    throw new Error('createJsonRestTtsAdapter: non-empty `voiceField` is required.');
+  }
+  const textField = config.textField ?? 'text';
+  const maxRetries = Math.max(1, config.maxRetries ?? 3);
+
+  return {
+    id: config.id,
+    async synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult> {
+      const token =
+        typeof config.token === 'function' ? await config.token() : config.token;
+      if (!token) {
+        throw new Error(`[${config.id}] Missing authentication token for TTS synthesis.`);
+      }
+
+      const payload: Record<string, unknown> = {
+        ...(config.extraBody ?? {}),
+        [textField]: req.speechText,
+        [config.voiceField]: req.profile.providerVoiceId,
+      };
+      if (config.speedField) {
+        payload[config.speedField] = req.profile.speechRate ?? 1.0;
+      }
+
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < maxRetries; attempt++) {
+        try {
+          const res = await fetch(config.endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+              ...(config.headers ?? {}),
+            },
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) {
+            const errBody = await res.text().catch(() => '');
+            throw new Error(
+              `[${config.id}] HTTP ${res.status} on ${req.shotId}: ${errBody.slice(0, 200)}`,
+            );
+          }
+
+          let parsed: JsonRestTtsParsedResponse;
+          if (config.parseResponse) {
+            parsed = await config.parseResponse(res);
+          } else {
+            const raw = new Uint8Array(await res.arrayBuffer());
+            const detected = detectAudioFormat(raw);
+            if (!detected) {
+              const preview = new TextDecoder().decode(raw.subarray(0, 180));
+              throw new Error(
+                `[${config.id}] Expected WAV/MP3 binary audio on ${req.shotId}, got unrecognized payload: ${preview}`,
+              );
+            }
+            parsed = { audioBytes: raw, sourceFormat: detected };
+          }
+
+          fs.mkdirSync(path.dirname(req.outputPath), { recursive: true });
+          const srcFmt =
+            parsed.sourceFormat ?? detectAudioFormat(parsed.audioBytes) ?? 'wav';
+          const wantsMp3 =
+            req.outputPath.toLowerCase().endsWith('.mp3') || config.transcodeWavToMp3;
+
+          if (srcFmt === 'wav' && wantsMp3) {
+            const tmpWav = `${req.outputPath}.raw.wav`;
+            fs.writeFileSync(tmpWav, parsed.audioBytes);
+            try {
+              execFileSync(req.ffmpegPath ?? 'ffmpeg', [
+                '-y',
+                '-v',
+                'error',
+                '-i',
+                tmpWav,
+                '-ar',
+                '44100',
+                '-ac',
+                '1',
+                '-c:a',
+                'libmp3lame',
+                '-b:a',
+                '160k',
+                req.outputPath,
+              ]);
+            } finally {
+              fs.rmSync(tmpWav, { force: true });
+            }
+            const durationSec = measureAudioFileDurationSec(
+              req.outputPath,
+              req.ffprobePath ?? 'ffprobe',
+            );
+            return {
+              audioPath: req.outputPath,
+              durationSec,
+              format: 'mp3',
+              nativeWords: parsed.nativeWords,
+            };
+          }
+
+          fs.writeFileSync(req.outputPath, parsed.audioBytes);
+          const durationSec = measureAudioFileDurationSec(
+            req.outputPath,
+            req.ffprobePath ?? 'ffprobe',
+          );
+          return {
+            audioPath: req.outputPath,
+            durationSec,
+            format: srcFmt,
+            nativeWords: parsed.nativeWords,
+          };
+        } catch (err) {
+          lastErr = err;
+          if (attempt + 1 < maxRetries) {
+            await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+          }
+        }
+      }
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+    },
+  };
+}
+
+/** Encode mono `Float32Array` (`[-1, 1]`) into a standard 16-bit PCM RIFF/WAVE buffer. */
+export function encodeMonoWavPcm16(pcm: Float32Array, sampleRate = 24000): Uint8Array {
+  const numSamples = pcm.length;
+  const dataBytes = numSamples * 2;
+  const buf = new ArrayBuffer(44 + dataBytes);
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+
+  u8.set([0x52, 0x49, 0x46, 0x46], 0); // 'RIFF'
+  dv.setUint32(4, 36 + dataBytes, true);
+  u8.set([0x57, 0x41, 0x56, 0x45], 8); // 'WAVE'
+  u8.set([0x66, 0x6d, 0x74, 0x20], 12); // 'fmt '
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true); // PCM
+  dv.setUint16(22, 1, true); // mono
+  dv.setUint32(24, sampleRate, true);
+  dv.setUint32(28, sampleRate * 2, true);
+  dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true);
+  u8.set([0x64, 0x61, 0x74, 0x61], 36); // 'data'
+  dv.setUint32(40, dataBytes, true);
+
+  let off = 44;
+  for (let i = 0; i < numSamples; i++) {
+    const clamped = Math.max(-1, Math.min(1, pcm[i]));
+    dv.setInt16(off, Math.round(clamped * 32767), true);
+    off += 2;
+  }
+  return u8;
+}
+
+export interface DeterministicToneTtsOptions {
+  readonly id?: string;
+  /** Override fundamental frequency in Hz (defaults to `122 Hz` for male, `232 Hz` for female). */
+  readonly fundamentalHz?: number | ((profile: VoiceProfileSpec) => number);
+  readonly sampleRate?: number;
+  /** Seconds per spoken character at `1.0x` (`default = 0.21`). */
+  readonly secPerChar?: number;
+}
+
+/**
+ * Zero-network deterministic harmonic speech-cadence synthesizer for offline CI tests,
+ * pipeline dry-runs, and acoustic `F0` gate verification.
+ */
+export function createDeterministicToneTtsAdapter(
+  options: DeterministicToneTtsOptions = {},
+): TtsProviderAdapter {
+  const sampleRate = options.sampleRate ?? 24000;
+  const secPerChar = options.secPerChar ?? 0.21;
+
+  return {
+    id: options.id ?? 'deterministic-tone-tts',
+    async synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult> {
+      const f0 =
+        typeof options.fundamentalHz === 'function'
+          ? options.fundamentalHz(req.profile)
+          : (options.fundamentalHz ??
+            (req.profile.gender === 'female' ? 232 : 122));
+
+      const rate = req.profile.speechRate ?? 1.0;
+      const chunks = req.speechText
+        .split(/[，。！？；：、\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const words: EvidenceWord[] = [];
+      let cursorSec = 0.08;
+      const segments: Array<{ startSec: number; endSec: number }> = [];
+
+      for (const ch of chunks) {
+        const chars = Array.from(ch);
+        const dur = Math.max(0.28, (chars.length * secPerChar) / rate);
+        const charDur = dur / Math.max(1, chars.length);
+        for (let i = 0; i < chars.length; i++) {
+          words.push({
+            text: chars[i],
+            startSec: +(cursorSec + i * charDur).toFixed(3),
+            endSec: +(cursorSec + (i + 1) * charDur).toFixed(3),
+          });
+        }
+        segments.push({ startSec: cursorSec, endSec: cursorSec + dur });
+        cursorSec += dur + 0.16; // natural breath pause valley
+      }
+
+      const totalSec = Math.max(0.6, cursorSec + 0.08);
+      const totalSamples = Math.round(totalSec * sampleRate);
+      const pcm = new Float32Array(totalSamples);
+
+      let phase = 0;
+      for (const seg of segments) {
+        const i0 = Math.max(0, Math.floor(seg.startSec * sampleRate));
+        const i1 = Math.min(totalSamples, Math.ceil(seg.endSec * sampleRate));
+        const len = Math.max(1, i1 - i0);
+        for (let i = i0; i < i1; i++) {
+          const u = (i - i0) / len;
+          const env = Math.min(1, u * 14) * Math.min(1, (1 - u) * 14);
+          const vibrato = 1 + 0.015 * Math.sin(2 * Math.PI * 5.2 * (i / sampleRate));
+          phase += (2 * Math.PI * f0 * vibrato) / sampleRate;
+          const sample =
+            0.52 * Math.sin(phase) +
+            0.24 * Math.sin(2 * phase) +
+            0.11 * Math.sin(3 * phase);
+          pcm[i] = sample * env * 0.65;
+        }
+      }
+
+      const wavBytes = encodeMonoWavPcm16(pcm, sampleRate);
+      const wavPath = req.outputPath.replace(/\.mp3$/i, '.wav');
+      fs.mkdirSync(path.dirname(wavPath), { recursive: true });
+      fs.writeFileSync(wavPath, wavBytes);
+
+      return {
+        audioPath: wavPath,
+        durationSec: +(totalSamples / sampleRate).toFixed(4),
+        format: 'wav',
+        nativeWords: words,
+      };
+    },
+  };
+}
+
+/**
+ * Default word aligner that passes through native TTS word timestamps when present,
+ * or returns an empty array so `@holtjs/stage/subtitles` uses cumulative acoustic/weight alignment.
+ */
+export function createPassthroughWordAligner(): WordAlignerAdapter {
+  return {
+    id: 'passthrough-or-acoustic',
+    async align(input: WordAlignerInput): Promise<readonly EvidenceWord[]> {
+      return input.nativeWords ?? [];
+    },
+  };
+}

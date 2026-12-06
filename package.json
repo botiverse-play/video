@@ -1,0 +1,71 @@
+{
+  "name": "@holtjs/video",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.34.9",
+  "description": "Deterministic programmable video production pipeline, voice acoustic F0 & 3B1B/Vox cognitive-load gates, content-addressed TTS/subtitle DAG, and interactive HTML review workbench on top of @holtjs/stage.",
+  "license": "Apache-2.0",
+  "author": "Botiverse, Inc.",
+  "homepage": "https://holt.js.org",
+  "bugs": {
+    "url": "https://github.com/botiverse-play/video/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/botiverse-play/video.git"
+  },
+  "keywords": [
+    "holt",
+    "video",
+    "programmable-video",
+    "motion-design",
+    "subtitles",
+    "tts",
+    "word-alignment",
+    "progressive-disclosure",
+    "cognitive-load",
+    "storyboard",
+    "review-workbench",
+    "ai-agents",
+    "typescript",
+    "zero-dependency"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "peerDependencies": {
+    "@holtjs/stage": ">=0.20.0"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./manifest": "./src/manifest.ts",
+    "./gates": "./src/gates.ts",
+    "./tts": "./src/tts.ts",
+    "./pipeline": "./src/pipeline.ts",
+    "./workbench": "./src/workbench.ts"
+  },
+  "files": [
+    "src",
+    "skills/video",
+    "llms.txt",
+    "CHANGELOG.md",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test --no-warnings test/*.test.ts",
+    "build": "node scripts/pack.mjs",
+    "pack": "node scripts/pack.mjs",
+    "size": "node scripts/size.mjs"
+  },
+  "devDependencies": {
+    "@holtjs/stage": "^0.20.0",
+    "@types/node": "^24.19.4",
+    "tsdown": "0.23.7",
+    "typescript": "7.0.2"
+  }
+}

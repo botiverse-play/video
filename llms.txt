@@ -1,0 +1,10 @@
+# @holtjs/video
+
+> Deterministic programmable video production pipeline, voice acoustic F0 & cognitive-load gates, content-addressed TTS/subtitle DAG, and interactive HTML review workbench on top of @holtjs/stage.
+
+## Subpaths
+- `@holtjs/video`: `defineVideoProject`, `runVideoAudioPipeline`, `exportReviewWorkbench`, `promoteImmutableRelease`
+- `@holtjs/video/gates`: `compileVideoScript`, `verifyFactLedger`, `analyzePcmPitchHz`, `verifyVoiceAudioGate`, `validateStoryboardAttention`
+- `@holtjs/video/tts`: `createJsonRestTtsAdapter`, `createDeterministicToneTtsAdapter`, `createPassthroughWordAligner`
+- `@holtjs/video/pipeline`: `runVideoAudioPipeline`, `computeShotAudioHash`, `promoteImmutableRelease`
+- `@holtjs/video/workbench`: `exportReviewWorkbench`

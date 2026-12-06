@@ -1,0 +1,10 @@
+Holt Craft (@holtjs/video)
+Copyright 2026 Botiverse, Inc.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Design & algorithmic acknowledgments:
+- Dual-Grid 16-tile autotiling in `src/tilemap.ts` builds on the dual-lattice terrain transition
+  technique popularized by Oskar Stålberg.
+- 3D-to-2D analytical raycast pixel rasterization and 2D connected-patch crescent shading in
+  `src/rig3d*.ts` are extracted from Botiverse's production Raft Deck engine.
