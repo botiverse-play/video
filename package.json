@@ -46,8 +46,7 @@
     "./pipeline": "./src/pipeline.ts",
     "./workbench": "./src/workbench.ts",
     "./studio": "./src/studio.ts",
-    "./video-gen": "./src/video-gen.ts",
-    "./sdf3d": "./src/sdf3d.ts"
+    "./video-gen": "./src/video-gen.ts"
   },
   "files": [
     "src",

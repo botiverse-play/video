@@ -5,7 +5,6 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   VoiceProfileMismatchError,
-  WGSL_SDF3D_STDLIB,
   compileVideoScript,
   createDeterministicToneTtsAdapter,
   createVideoStudioServer,
@@ -470,9 +469,6 @@ test('mapShotTimeToVideoTime locks normalized video beats to spoken anchors and 
 });
 
 test('v0.4.0: validateCharacterConsistency blocks unanchored T2V character drift and AI diffusion on exact-geometry shots', () => {
-  assert.match(WGSL_SDF3D_STDLIB, /fn sdSphericalArcLoop/);
-  assert.match(WGSL_SDF3D_STDLIB, /fn evalAstroSprout/);
-
   const badReport = validateCharacterConsistency({
     characters: [
       { id: 'astro-sprout', name: 'Astro-Sprout', kind: 'sdf3d-rig', sdfRigId: 'astro-sprout' },

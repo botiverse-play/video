@@ -110,13 +110,3 @@ export {
   type VideoGeneratorAdapter,
   type VideoTimeMappingResult,
 } from './video-gen.ts';
-
-export {
-  WGSL_SDF3D_STDLIB,
-  createWebGpuSdfRenderer,
-  renderSdfSceneToMp4,
-  type CreateWebGpuSdfRendererOptions,
-  type RenderSdfSceneToMp4Options,
-  type WebGpuSdfRendererHandle,
-  type WebGpuSdfUniformState,
-} from './sdf3d.ts';

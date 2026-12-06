@@ -10,4 +10,3 @@
 - `@holtjs/video/workbench`: `exportReviewWorkbench`
 - `@holtjs/video/studio`: `createVideoStudioServer`
 - `@holtjs/video/video-gen`: `createAsyncTaskVideoAdapter`, `computeShotVideoHash`, `mapShotTimeToVideoTime`
-- `@holtjs/video/sdf3d`: `WGSL_SDF3D_STDLIB`, `createWebGpuSdfRenderer`, `renderSdfSceneToMp4`
