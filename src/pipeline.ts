@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   computeShotTimingBudget,
   decodeWavMonoPcm,
+  measureSubtitleUnits,
   parseAnnotatedScript,
   resolveScriptAnchors,
   validateShotTimings,
@@ -15,6 +16,7 @@ import {
 import type { VideoCutTransition } from '@holtjs/stage/headless';
 import {
   compileVideoScript,
+  splitIntoRhythmicSubtitleCues,
   validateStoryboardAttention,
   verifyFactLedger,
   verifyVoiceAudioGate,
@@ -24,6 +26,7 @@ import {
 } from './gates.ts';
 import {
   resolveExpectedPitchHz,
+  type SubtitleRhythmOptions,
   type VideoProjectManifest,
 } from './manifest.ts';
 import {
@@ -79,6 +82,11 @@ export type VideoJobEvent =
       readonly timestamp: string;
     };
 
+export interface VideoSubtitleCue extends SubtitleCue {
+  /** Zero-based index of the parent spoken `ShotSpec.clauses` item inside the shot. */
+  readonly clauseIndex?: number;
+}
+
 export interface ClauseTimelineEntry {
   readonly index: number;
   readonly raw: string;
@@ -87,6 +95,8 @@ export interface ClauseTimelineEntry {
   readonly endSec: number;
   readonly pauseAfterSec: number;
   readonly units: number;
+  readonly subCueCount?: number;
+  readonly maxSubCueUnits?: number;
 }
 
 export interface ShotTimelineEntry {
@@ -138,13 +148,15 @@ export interface VideoTimelineManifest {
   readonly totalFrames: number;
   readonly shots: readonly ShotTimelineEntry[];
   readonly anchors: Readonly<Record<string, AnchorTimelineEntry>>;
-  readonly subtitleCues: readonly SubtitleCue[];
+  readonly subtitleCues: readonly VideoSubtitleCue[];
   readonly gates: {
     readonly scriptCompiled: boolean;
     readonly factChecked: boolean;
     readonly attentionChecked: boolean;
     readonly acousticPitchVerified: boolean;
     readonly unclosedQuotes: number;
+    readonly maxSubtitleUnits: number;
+    readonly subtitleOverflowCount: number;
     readonly timingWarnings: readonly ShotTimingWarning[];
   };
 }
@@ -194,6 +206,118 @@ interface CachedShotMeta {
   readonly words: readonly EvidenceWord[];
   readonly waveformPeaks?: readonly number[];
   readonly chunkSpans?: readonly ChunkTimingSpan[];
+}
+
+function appendRhythmicSubCues(params: {
+  readonly displayClean: string;
+  readonly clauseStartSec: number;
+  readonly clauseEndSec: number;
+  readonly shotIndex: number;
+  readonly clauseIndex: number;
+  readonly voStartSec: number;
+  readonly shotWords: readonly EvidenceWord[];
+  readonly subtitleStyle?: SubtitleRhythmOptions;
+  readonly outCues: VideoSubtitleCue[];
+}): { readonly subCueCount: number; readonly maxSubCueUnits: number } {
+  const parts = splitIntoRhythmicSubtitleCues(
+    params.displayClean,
+    params.subtitleStyle,
+  );
+  if (parts.length === 0) return { subCueCount: 0, maxSubCueUnits: 0 };
+
+  if (parts.length === 1) {
+    const u = +measureSubtitleUnits(parts[0]).toFixed(2);
+    params.outCues.push({
+      index: params.outCues.length,
+      segmentIndex: params.shotIndex,
+      clauseIndex: params.clauseIndex,
+      text: parts[0],
+      startSec: params.clauseStartSec,
+      endSec: params.clauseEndSec,
+      units: u,
+    });
+    return { subCueCount: 1, maxSubCueUnits: u };
+  }
+
+  // Filter shot-local word timestamps belonging to this clause window
+  const localMin = params.clauseStartSec - params.voStartSec - 0.08;
+  const localMax = params.clauseEndSec - params.voStartSec + 0.08;
+  const clauseWords = params.shotWords.filter(
+    (w) => w.startSec >= localMin && w.endSec <= localMax + 0.15,
+  );
+
+  const weights = parts.map((p) => Math.max(1, measureSubtitleUnits(p)));
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+  const totalSpan = Math.max(0.25 * parts.length, params.clauseEndSec - params.clauseStartSec);
+
+  let wordCursor = 0;
+  let maxSubCueUnits = 0;
+  let propCursor = params.clauseStartSec;
+
+  for (let pIdx = 0; pIdx < parts.length; pIdx++) {
+    const text = parts[pIdx];
+    const u = +measureSubtitleUnits(text).toFixed(2);
+    if (u > maxSubCueUnits) maxSubCueUnits = u;
+
+    const propDur = (totalSpan * weights[pIdx]) / totalWeight;
+    let subStart = propCursor;
+    let subEnd =
+      pIdx === parts.length - 1
+        ? params.clauseEndSec
+        : propCursor + Math.max(0.22, propDur - 0.02);
+
+    // Snap to exact 10ms character/word timestamps when available
+    const normChars = Array.from(
+      text.replace(/[\s，。！？：；、“”‘’（）《》「」—….,!?;:'"()-]/g, ''),
+    );
+    if (clauseWords.length > 0 && normChars.length > 0 && wordCursor < clauseWords.length) {
+      let firstMatch = -1;
+      let lastMatch = -1;
+      let scan = wordCursor;
+      for (const ch of normChars) {
+        for (let look = scan; look < Math.min(clauseWords.length, scan + 6); look++) {
+          if (clauseWords[look].text.includes(ch) || ch.includes(clauseWords[look].text)) {
+            if (firstMatch < 0) firstMatch = look;
+            lastMatch = look;
+            scan = look + 1;
+            break;
+          }
+        }
+      }
+      if (firstMatch >= 0 && lastMatch >= firstMatch) {
+        const prevCueEnd =
+          params.outCues.length > 0
+            ? params.outCues[params.outCues.length - 1].endSec
+            : 0;
+        const wStart = params.voStartSec + clauseWords[firstMatch].startSec;
+        const wEnd = params.voStartSec + clauseWords[lastMatch].endSec;
+        subStart = Math.max(params.clauseStartSec, prevCueEnd + 0.02, wStart);
+        subEnd =
+          pIdx === parts.length - 1
+            ? Math.max(subStart + 0.22, params.clauseEndSec)
+            : Math.min(params.clauseEndSec - 0.04, Math.max(subStart + 0.22, wEnd));
+        wordCursor = lastMatch + 1;
+      }
+    }
+
+    const prevEnd =
+      params.outCues.length > 0 ? params.outCues[params.outCues.length - 1].endSec : 0;
+    const sRounded = +Math.max(params.clauseStartSec, prevEnd + 0.02, subStart).toFixed(3);
+    const eRounded = +Math.max(sRounded + 0.2, subEnd).toFixed(3);
+
+    params.outCues.push({
+      index: params.outCues.length,
+      segmentIndex: params.shotIndex,
+      clauseIndex: params.clauseIndex,
+      text,
+      startSec: sRounded,
+      endSec: eRounded,
+      units: u,
+    });
+    propCursor = propCursor + propDur;
+  }
+
+  return { subCueCount: parts.length, maxSubCueUnits };
 }
 
 function resolveEffectiveClausePause(
@@ -667,7 +791,7 @@ export async function runVideoAudioPipeline(
   let cursorSec = 0;
   const timelineShots: ShotTimelineEntry[] = [];
   const globalAnchors: Record<string, AnchorTimelineEntry> = {};
-  const allSubtitleCues: SubtitleCue[] = [];
+  const allSubtitleCues: VideoSubtitleCue[] = [];
 
   for (let i = 0; i < compiled.shots.length; i++) {
     const cs = compiled.shots[i];
@@ -752,13 +876,16 @@ export async function runVideoAudioPipeline(
           const endRounded = +Math.max(s0 + 0.22, e0).toFixed(3);
           const pauseAfter = tr.effectivePauses[cl.index] ?? 0;
 
-          allSubtitleCues.push({
-            index: allSubtitleCues.length,
-            segmentIndex: i,
-            text: cl.displayClean,
-            startSec: startRounded,
-            endSec: endRounded,
-            units: cl.units,
+          const subStats = appendRhythmicSubCues({
+            displayClean: cl.displayClean,
+            clauseStartSec: startRounded,
+            clauseEndSec: endRounded,
+            shotIndex: i,
+            clauseIndex: cl.index,
+            voStartSec,
+            shotWords: tr.words,
+            subtitleStyle: manifest.subtitleStyle,
+            outCues: allSubtitleCues,
           });
           clauseEntries.push({
             index: cl.index,
@@ -768,6 +895,8 @@ export async function runVideoAudioPipeline(
             endSec: endRounded,
             pauseAfterSec: pauseAfter,
             units: cl.units,
+            subCueCount: subStats.subCueCount,
+            maxSubCueUnits: subStats.maxSubCueUnits,
           });
         }
       }
@@ -820,13 +949,16 @@ export async function runVideoAudioPipeline(
         const e0 = Math.min(maxEnd, Math.max(s0 + 0.35, win.endSec));
         const startRounded = +s0.toFixed(3);
         const endRounded = +Math.max(s0 + 0.25, e0).toFixed(3);
-        allSubtitleCues.push({
-          index: allSubtitleCues.length,
-          segmentIndex: i,
-          text: clauseInfo.displayClean,
-          startSec: startRounded,
-          endSec: endRounded,
-          units: clauseInfo.units,
+        const subStats = appendRhythmicSubCues({
+          displayClean: clauseInfo.displayClean,
+          clauseStartSec: startRounded,
+          clauseEndSec: endRounded,
+          shotIndex: i,
+          clauseIndex: idx,
+          voStartSec,
+          shotWords: tr.words,
+          subtitleStyle: manifest.subtitleStyle,
+          outCues: allSubtitleCues,
         });
         clauseEntries.push({
           index: idx,
@@ -836,6 +968,8 @@ export async function runVideoAudioPipeline(
           endSec: endRounded,
           pauseAfterSec: tr.effectivePauses[idx] ?? 0,
           units: clauseInfo.units,
+          subCueCount: subStats.subCueCount,
+          maxSubCueUnits: subStats.maxSubCueUnits,
         });
       }
     }
@@ -876,11 +1010,16 @@ export async function runVideoAudioPipeline(
     })),
   );
 
+  const maxAllowedCueUnits = manifest.subtitleStyle?.maxCueUnits ?? 19;
   let unclosedQuotes = 0;
+  let maxSubtitleUnits = 0;
+  let subtitleOverflowCount = 0;
   for (const cue of allSubtitleCues) {
     const openQ = (cue.text.match(/“/g) ?? []).length;
     const closeQ = (cue.text.match(/”/g) ?? []).length;
     if (openQ !== closeQ) unclosedQuotes++;
+    if (cue.units > maxSubtitleUnits) maxSubtitleUnits = cue.units;
+    if (cue.units > maxAllowedCueUnits + 1.5) subtitleOverflowCount++;
   }
 
   const totalFrames = Math.round(cursorSec * fps);
@@ -912,6 +1051,8 @@ export async function runVideoAudioPipeline(
       attentionChecked: true,
       acousticPitchVerified: true,
       unclosedQuotes,
+      maxSubtitleUnits: +maxSubtitleUnits.toFixed(1),
+      subtitleOverflowCount,
       timingWarnings,
     },
   };

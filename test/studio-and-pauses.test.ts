@@ -86,6 +86,33 @@ test('v0.2.0: normalizeExpressiveAnnotations strips [curious]/[sighs]/[pause] fr
       withPauseRes.timeline.subtitleCues[0].text,
       '作者栏只署着六个字母：OpenAI',
     );
+
+    // Long 47.8u continuous TTS sentence splits into <= 19u single-row cues with zero unclosed quotes
+    const longSentenceRes = await runVideoAudioPipeline(
+      {
+        ...baseManifest,
+        shots: [
+          {
+            id: 'shot-08',
+            act: 3,
+            visualMode: 'stage',
+            kind: 'diagram',
+            clauses: [
+              '而莫里森、沃克、马诺莱斯库、任秋宇等学者接力打磨的“绞缠千层面模”，就像给四维空间做医学 CT 切片！',
+            ],
+          },
+        ],
+      },
+      {
+        workDir: path.join(tmpDir, 'long-cue'),
+        tts,
+        audioExtension: 'wav',
+      },
+    );
+    assert.ok(longSentenceRes.timeline.subtitleCues.length >= 3);
+    assert.ok(longSentenceRes.timeline.gates.maxSubtitleUnits <= 19);
+    assert.equal(longSentenceRes.timeline.gates.subtitleOverflowCount, 0);
+    assert.equal(longSentenceRes.timeline.gates.unclosedQuotes, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
