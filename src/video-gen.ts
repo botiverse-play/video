@@ -155,6 +155,8 @@ export interface WarpVideoClipOptions {
   readonly preset?: string;
   readonly ffmpegPath?: string;
   readonly ffprobePath?: string;
+  /** Maximum allowed slow-motion stretch ratio (`segShot / segVid`) before throwing to prevent choppy low-FPS slideshows (`default = 2.5`; pass `Infinity` to override). */
+  readonly maxStretchRatio?: number;
 }
 
 export interface WarpVideoClipResult {
@@ -224,6 +226,7 @@ export function warpVideoClipToShotDuration(options: WarpVideoClipOptions): Warp
   const segLabels: string[] = [];
   const scaleChain = `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
 
+  const maxStretch = options.maxStretchRatio ?? 2.5;
   for (let i = 0; i < segCount; i++) {
     const a = knots[i];
     const b = knots[i + 1];
@@ -234,6 +237,11 @@ export function warpVideoClipToShotDuration(options: WarpVideoClipOptions): Warp
 
     if (segVid > 0.015) {
       const stretch = segShot / segVid;
+      if (stretch > maxStretch && segShot > 1.0) {
+        throw new Error(
+          `warpVideoClipToShotDuration: segment #${i} stretches ${segVid.toFixed(2)}s source video across ${segShot.toFixed(2)}s (${stretch.toFixed(1)}x > maxStretchRatio=${maxStretch}x), which causes choppy low-FPS playback. Render the procedural scene natively at shotDurSec instead.`,
+        );
+      }
       filters.push(
         `[0:v]trim=start=${a.videoSec.toFixed(4)}:end=${b.videoSec.toFixed(4)},setpts=(PTS-STARTPTS)*${stretch.toFixed(6)},fps=${fps},${scaleChain},format=yuv420p[${lab}]`,
       );

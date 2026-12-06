@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   VoiceProfileMismatchError,
+  compactEvidenceWordsForAlignment,
   compileVideoScript,
   computeCanonicalHash,
   createDeterministicToneTtsAdapter,
@@ -706,6 +707,101 @@ test('v0.5.0: warpVideoClipToShotDuration and runPostEncodeVideoQa verify exact 
     assert.ok(qa.durationDriftSec <= 0.25);
     assert.ok(fs.existsSync(contactPng));
     assert.ok(fs.existsSync(qaJson));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.1: character-level TTS timestamps align <465 页 | 四百六十五页> right at onset of "四" without skipping digits', async () => {
+  const compacted = compactEvidenceWordsForAlignment([
+    { text: 'O', startSec: 0.1, endSec: 0.15 },
+    { text: 'p', startSec: 0.15, endSec: 0.2 },
+    { text: 'e', startSec: 0.2, endSec: 0.25 },
+    { text: 'n', startSec: 0.25, endSec: 0.3 },
+    { text: 'A', startSec: 0.3, endSec: 0.35 },
+    { text: 'I', startSec: 0.35, endSec: 0.4 },
+    { text: '，', startSec: 0.42, endSec: 0.45 },
+    { text: '四', startSec: 5.74, endSec: 5.82 },
+    { text: '百', startSec: 5.85, endSec: 5.95 },
+    { text: '六', startSec: 6.0, endSec: 6.1 },
+    { text: '十', startSec: 6.15, endSec: 6.25 },
+    { text: '五', startSec: 6.3, endSec: 6.5 },
+    { text: '页', startSec: 6.6, endSec: 6.8 },
+  ]);
+  assert.deepEqual(
+    compacted.map((w) => w.text),
+    ['OpenAI', '四百六十五', '页'],
+  );
+  assert.equal(compacted[1].startSec, 5.74);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'holt-video-num-align-'));
+  try {
+    const toneTts = createDeterministicToneTtsAdapter({ fundamentalHz: 120 });
+    const customTts = {
+      id: 'char-stream-tts',
+      async synthesize(req: Parameters<typeof toneTts.synthesize>[0]) {
+        const r = await toneTts.synthesize(req);
+        return {
+          ...r,
+          nativeWords: [
+            { text: 'O', startSec: 0.2, endSec: 0.25 },
+            { text: 'p', startSec: 0.25, endSec: 0.3 },
+            { text: 'e', startSec: 0.3, endSec: 0.35 },
+            { text: 'n', startSec: 0.35, endSec: 0.4 },
+            { text: 'A', startSec: 0.4, endSec: 0.45 },
+            { text: 'I', startSec: 0.45, endSec: 0.5 },
+            { text: '悄', startSec: 0.6, endSec: 0.7 },
+            { text: '悄', startSec: 0.7, endSec: 0.8 },
+            { text: '往', startSec: 0.8, endSec: 0.9 },
+            { text: '公', startSec: 0.9, endSec: 1.0 },
+            { text: '开', startSec: 1.0, endSec: 1.1 },
+            { text: '仓', startSec: 1.1, endSec: 1.2 },
+            { text: '库', startSec: 1.2, endSec: 1.3 },
+            { text: '推', startSec: 1.3, endSec: 1.4 },
+            { text: '进', startSec: 1.4, endSec: 1.5 },
+            { text: '了', startSec: 1.5, endSec: 1.6 },
+            { text: '四', startSec: 1.9, endSec: 2.0 },
+            { text: '百', startSec: 2.0, endSec: 2.1 },
+            { text: '六', startSec: 2.1, endSec: 2.2 },
+            { text: '十', startSec: 2.2, endSec: 2.3 },
+            { text: '五', startSec: 2.3, endSec: 2.45 },
+            { text: '页', startSec: 2.55, endSec: 2.7 },
+            { text: '数', startSec: 2.75, endSec: 2.85 },
+            { text: '学', startSec: 2.85, endSec: 2.95 },
+            { text: '论', startSec: 2.95, endSec: 3.05 },
+            { text: '文', startSec: 3.05, endSec: 3.2 },
+          ],
+        };
+      },
+    };
+
+    const res = await runVideoAudioPipeline(
+      defineVideoProject({
+        slug: 'num-align',
+        title: 'Num Align',
+        version: 'v1',
+        voiceProfile: { id: 'm', label: 'M', providerVoiceId: 'm', gender: 'male' },
+        shots: [
+          {
+            id: 's1',
+            act: 1,
+            visualMode: 'document-highlight',
+            kind: 'b-roll-callout',
+            clauses: ['OpenAI 悄悄往公开仓库推进了 @{pages!}<465 页 | 四百六十五页>数学论文'],
+          },
+        ],
+      }),
+      { workDir: tmpDir, tts: customTts, audioExtension: 'wav' },
+    );
+
+    const cue465 = res.timeline.subtitleCues.find((c) => c.text.includes('465'));
+    assert.ok(cue465, 'expected 465 subtitle cue');
+    const voStart = res.timeline.shots[0].voStartSec;
+    // Must start right at `voStart + 1.90s` ("四"), NOT at `voStart + 2.55s` ("页")!
+    assert.ok(
+      Math.abs(cue465!.startSec - (voStart + 1.9)) < 0.08,
+      `cue465.startSec=${cue465!.startSec} expected ~${(voStart + 1.9).toFixed(2)}`,
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
