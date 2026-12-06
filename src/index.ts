@@ -9,6 +9,8 @@ export {
   type ShotClauseInput,
   type ShotClauseSpec,
   type ShotSpec,
+  type ShotVideoTakeSpec,
+  type ShotVideoTimeAnchor,
   type StoryboardElementKind,
   type StoryboardElementSpec,
   type SubtitleRhythmOptions,
@@ -85,7 +87,22 @@ export {
 
 export {
   createVideoStudioServer,
+  type StudioVideoGeneratorOption,
   type StudioVoiceOption,
   type VideoStudioServerHandle,
   type VideoStudioServerOptions,
 } from './studio.ts';
+
+export {
+  computeShotVideoHash,
+  createAsyncTaskVideoAdapter,
+  mapShotTimeToVideoTime,
+  type AsyncTaskVideoAdapterConfig,
+  type AsyncVideoPollState,
+  type AsyncVideoPollStatus,
+  type ComputeShotVideoHashInput,
+  type VideoGenerateRequest,
+  type VideoGenerateResult,
+  type VideoGeneratorAdapter,
+  type VideoTimeMappingResult,
+} from './video-gen.ts';
