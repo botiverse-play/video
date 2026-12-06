@@ -493,9 +493,11 @@ function renderStudioHtml(initialState: unknown): string {
 
   .nle-shell {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 48px minmax(0, 1fr) 264px;
     height: 100vh;
     width: 100vw;
+    overflow: hidden;
   }
 
   /* Top Header */
@@ -503,15 +505,17 @@ function renderStudioHtml(initialState: unknown): string {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 0 14px;
+    gap: 10px;
+    padding: 0 12px;
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
+    min-width: 0;
   }
   .brand-cluster {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
+    flex: 1 1 180px;
     min-width: 0;
   }
   .brand-pill {
@@ -538,19 +542,21 @@ function renderStudioHtml(initialState: unknown): string {
   .voice-cluster {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-wrap: nowrap;
+    min-width: 0;
+    overflow-x: auto;
   }
   .voice-btn {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 10px;
+    gap: 5px;
+    padding: 4px 8px;
     border-radius: 7px;
     border: 1px solid var(--border);
     background: var(--bg-elev);
     color: var(--text-dim);
-    font-size: 12px;
+    font-size: 11.5px;
     cursor: pointer;
     transition: border-color 0.15s, background 0.15s, color 0.15s;
     white-space: nowrap;
