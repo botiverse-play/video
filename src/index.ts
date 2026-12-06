@@ -1,10 +1,13 @@
 export {
   VOICE_PITCH_RANGES,
   defineVideoProject,
+  normalizeShotClause,
   resolveExpectedPitchHz,
   type CognitiveBudgetOptions,
   type FactCheckLedger,
   type FactClaimEntry,
+  type ShotClauseInput,
+  type ShotClauseSpec,
   type ShotSpec,
   type StoryboardElementKind,
   type StoryboardElementSpec,
@@ -19,6 +22,7 @@ export {
   analyzeAudioFilePitchHz,
   analyzePcmPitchHz,
   compileVideoScript,
+  normalizeExpressiveAnnotations,
   validateStoryboardAttention,
   verifyFactLedger,
   verifyVoiceAudioGate,
@@ -41,7 +45,9 @@ export {
   createPassthroughWordAligner,
   createStreamingWsTtsAdapter,
   encodeMonoWavPcm16,
+  extractAudioWaveformPeaks,
   measureAudioFileDurationSec,
+  stripExpressiveTags,
   type DeterministicToneTtsOptions,
   type JsonRestTtsAdapterConfig,
   type JsonRestTtsParsedResponse,
@@ -58,6 +64,7 @@ export {
   promoteImmutableRelease,
   runVideoAudioPipeline,
   type AnchorTimelineEntry,
+  type ClauseTimelineEntry,
   type ComputeShotHashInput,
   type RunVideoAudioPipelineOptions,
   type RunVideoAudioPipelineResult,
@@ -72,3 +79,10 @@ export {
   type ExportReviewWorkbenchOptions,
   type ExportReviewWorkbenchResult,
 } from './workbench.ts';
+
+export {
+  createVideoStudioServer,
+  type StudioVoiceOption,
+  type VideoStudioServerHandle,
+  type VideoStudioServerOptions,
+} from './studio.ts';

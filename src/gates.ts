@@ -9,6 +9,7 @@ import {
   type ShotTimingBudget,
 } from '@holtjs/stage/subtitles';
 import {
+  normalizeShotClause,
   resolveExpectedPitchHz,
   type CognitiveBudgetOptions,
   type FactCheckLedger,
@@ -44,9 +45,42 @@ export interface VideoGateIssue {
 export interface CompiledClauseInfo {
   readonly index: number;
   readonly raw: string;
+  readonly annotated: string;
+  readonly pauseAfterSec: number;
   readonly parsed: ParsedAnnotatedScript;
   readonly displayClean: string;
   readonly units: number;
+}
+
+const EXPRESSIVE_TAG_RE =
+  /\[(pause|long pause|sighs?|chuckles?|laughs?|giggles?|curious|thoughtful|excited|whispers?|gasps?|happy|sad|serious|surprised|calm|hesitates?|clears throat)\]/gi;
+
+/**
+ * Convert bare inline expressive/prosody tags (such as `[pause]`, `[sighs]`, `[chuckles]`, `[curious]`)
+ * outside existing `<Display | spoken>` spans into spoken-only `<|[tag]>` annotations so TTS receives
+ * the expressive cue while on-screen subtitles remain clean.
+ */
+export function normalizeExpressiveAnnotations(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const lt = text.indexOf('<', i);
+    if (lt < 0) {
+      out += text.slice(i).replace(EXPRESSIVE_TAG_RE, '<|[$1]>');
+      break;
+    }
+    const gt = text.indexOf('>', lt + 1);
+    const hasPipe = gt > lt && text.slice(lt + 1, gt).includes('|');
+    if (gt > lt && hasPipe) {
+      out += text.slice(i, lt).replace(EXPRESSIVE_TAG_RE, '<|[$1]>');
+      out += text.slice(lt, gt + 1);
+      i = gt + 1;
+    } else {
+      out += text.slice(i, lt + 1).replace(EXPRESSIVE_TAG_RE, '<|[$1]>');
+      i = lt + 1;
+    }
+  }
+  return out;
 }
 
 export interface CompiledShotScript {
@@ -110,7 +144,9 @@ export function compileVideoScript(
   const speechRate = options.speechRate ?? 1.0;
 
   for (const shot of shots) {
-    const joinedAnnotated = shot.clauses.join('，');
+    const normClauses = shot.clauses.map(normalizeShotClause);
+    const annotatedList = normClauses.map((c) => normalizeExpressiveAnnotations(c.text));
+    const joinedAnnotated = annotatedList.join('，');
     const parsed = parseAnnotatedScript(joinedAnnotated);
     if (!parsed.speechText.trim()) {
       issues.push({
@@ -130,8 +166,11 @@ export function compileVideoScript(
     }
 
     const clauses: CompiledClauseInfo[] = [];
-    for (let i = 0; i < shot.clauses.length; i++) {
-      const cp = parseAnnotatedScript(shot.clauses[i]);
+    let totalExplicitPauseSec = 0;
+    for (let i = 0; i < normClauses.length; i++) {
+      const nc = normClauses[i];
+      const annotated = annotatedList[i];
+      const cp = parseAnnotatedScript(annotated);
       const displayClean = cp.subtitleInputText
         .replace(/^[，。：；、！？\s]+|[，。：；、\s]+$/g, '')
         .trim();
@@ -143,9 +182,13 @@ export function compileVideoScript(
           message: `[${shot.id} clause #${i + 1}] ${clauseDelimErr}`,
         });
       }
+      const pauseAfterSec = Math.max(0, nc.pauseAfterSec ?? 0);
+      totalExplicitPauseSec += pauseAfterSec;
       clauses.push({
         index: i,
-        raw: shot.clauses[i],
+        raw: nc.text,
+        annotated,
+        pauseAfterSec,
         parsed: cp,
         displayClean,
         units: measureSubtitleUnits(displayClean),
@@ -175,7 +218,7 @@ export function compileVideoScript(
       steps: shot.steps ?? Math.max(1, anchorOrder.length),
       speechRate,
       leadInSec: shot.leadInSec ?? 0.24,
-      postHoldSec: shot.postHoldSec ?? 0.95,
+      postHoldSec: (shot.postHoldSec ?? 0.95) + totalExplicitPauseSec,
     });
 
     compiledShots.push({
@@ -558,7 +601,9 @@ export function validateStoryboardAttention(
     const elements = shot.elements ?? [];
     if (elements.length === 0) continue;
 
-    const parsed = parseAnnotatedScript(shot.clauses.join('，'));
+    const parsed = parseAnnotatedScript(
+      shot.clauses.map((c) => normalizeShotClause(c).text).join('，'),
+    );
     const anchorIndex = new Map<string, number>();
     anchorIndex.set('start', 0);
     parsed.anchors.forEach((a, idx) => {
