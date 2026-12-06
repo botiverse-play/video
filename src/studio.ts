@@ -6,6 +6,7 @@ import {
   normalizeShotClause,
   type ShotClauseInput,
   type ShotSpec,
+  type ShotVideoTakeSpec,
   type VideoProjectManifest,
   type VoiceProfileSpec,
 } from './manifest.ts';
@@ -14,6 +15,7 @@ import {
   type VideoTimelineManifest,
 } from './pipeline.ts';
 import type { TtsProviderAdapter, WordAlignerAdapter } from './tts.ts';
+import type { VideoGeneratorAdapter } from './video-gen.ts';
 
 export interface StudioVoiceOption {
   readonly profile: VoiceProfileSpec;
@@ -23,10 +25,19 @@ export interface StudioVoiceOption {
   readonly badge?: string;
 }
 
+export interface StudioVideoGeneratorOption {
+  readonly id: string;
+  readonly label: string;
+  readonly badge?: string;
+  readonly defaultDurationSec?: number;
+  readonly adapter: VideoGeneratorAdapter;
+}
+
 export interface VideoStudioServerOptions {
   readonly workDir: string;
   readonly initialManifest: VideoProjectManifest;
   readonly voices: readonly StudioVoiceOption[];
+  readonly videoGenerators?: readonly StudioVideoGeneratorOption[];
   readonly host?: string;
   readonly port?: number;
   /** Secret capability key protecting remote tunnel access (auto-generated 128-bit hex if omitted). */
@@ -117,7 +128,27 @@ export async function createVideoStudioServer(
     try {
       const saved = JSON.parse(fs.readFileSync(manifestDiskPath, 'utf8')) as VideoProjectManifest;
       if (saved && Array.isArray(saved.shots) && saved.shots.length > 0) {
-        currentManifest = saved;
+        const initMap = new Map(options.initialManifest.shots.map((s) => [s.id, s]));
+        currentManifest = {
+          ...saved,
+          shots: saved.shots.map((s) => {
+            const initShot = initMap.get(s.id);
+            if (!initShot) return s;
+            const mergedTakes: ShotVideoTakeSpec[] = [...(s.videoTakes ?? [])];
+            for (const it of initShot.videoTakes ?? []) {
+              const existingIdx = mergedTakes.findIndex((t) => t.id === it.id);
+              if (existingIdx >= 0) mergedTakes[existingIdx] = it;
+              else mergedTakes.push(it);
+            }
+            return {
+              ...s,
+              videoPrompt: s.videoPrompt ?? initShot.videoPrompt,
+              assetPath: s.assetPath ?? initShot.assetPath,
+              videoTakes: mergedTakes.length > 0 ? mergedTakes : initShot.videoTakes,
+              activeVideoTakeId: s.activeVideoTakeId ?? initShot.activeVideoTakeId,
+            };
+          }),
+        };
       }
     } catch {
       // Ignore corrupt draft; boot from initialManifest
@@ -181,6 +212,12 @@ export async function createVideoStudioServer(
         v.badge ??
         (v.tts.supportsExpressiveTags ? '支持语气词' : '标准稳态'),
     })),
+    videoGenerators: (options.videoGenerators ?? []).map((g) => ({
+      id: g.id,
+      label: g.label,
+      badge: g.badge ?? 'AI 视频',
+      defaultDurationSec: g.defaultDurationSec ?? 12,
+    })),
   });
 
   const server = http.createServer(async (req, res) => {
@@ -195,7 +232,7 @@ export async function createVideoStudioServer(
         const cleanUrl = new URL(parsedUrl.toString());
         cleanUrl.searchParams.delete('k');
         const setCookie = `holt_studio_k=${encodeURIComponent(accessKey)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800`;
-        if (pathname === '/' && req.method === 'GET') {
+        if (pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
           res.writeHead(302, {
             'Set-Cookie': setCookie,
             Location: cleanUrl.pathname + cleanUrl.search,
@@ -211,13 +248,13 @@ export async function createVideoStudioServer(
         return;
       }
 
-      if (req.method === 'GET' && pathname === '/') {
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/') {
         const html = renderStudioHtml(buildPublicState());
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
         });
-        res.end(html);
+        res.end(req.method === 'HEAD' ? undefined : html);
         return;
       }
 
@@ -266,6 +303,140 @@ export async function createVideoStudioServer(
           'Cache-Control': 'no-cache',
         });
         fs.createReadStream(audioFile).pipe(res);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname.startsWith('/video/')) {
+        const rawName = decodeURIComponent(pathname.slice('/video/'.length));
+        const safeBase = path.basename(rawName);
+        const videoFile = path.join(options.workDir, 'video', safeBase);
+        if (!fs.existsSync(videoFile) || !fs.statSync(videoFile).isFile()) {
+          res.writeHead(404);
+          res.end('Video not found');
+          return;
+        }
+        const stat = fs.statSync(videoFile);
+        const mime = safeBase.toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4';
+        const range = req.headers.range;
+        if (range && range.startsWith('bytes=')) {
+          const [sStr, eStr] = range.slice(6).split('-');
+          const start = Math.max(0, Number.parseInt(sStr, 10) || 0);
+          const end = eStr
+            ? Math.min(stat.size - 1, Number.parseInt(eStr, 10))
+            : stat.size - 1;
+          if (start >= stat.size || start > end) {
+            res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+            res.end();
+            return;
+          }
+          res.writeHead(206, {
+            'Content-Type': mime,
+            'Content-Length': end - start + 1,
+            'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+            'Accept-Ranges': 'bytes',
+            'Cache-Control': 'public, max-age=3600',
+          });
+          fs.createReadStream(videoFile, { start, end }).pipe(res);
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Content-Length': stat.size,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'public, max-age=3600',
+        });
+        fs.createReadStream(videoFile).pipe(res);
+        return;
+      }
+
+      if (req.method === 'POST' && /^\/api\/shot\/[^/]+\/select-take$/.test(pathname)) {
+        const shotId = decodeURIComponent(pathname.split('/')[3] ?? '');
+        const body = await readJsonBody(req);
+        const takeId = String(body.takeId ?? '').trim();
+        if (!takeId) {
+          sendJson(res, 400, { ok: false, error: 'Missing takeId' });
+          return;
+        }
+        await runSerialized(async () => {
+          const found = currentManifest.shots.some((s) => s.id === shotId);
+          if (!found) throw new Error(`Unknown shotId "${shotId}"`);
+          currentManifest = {
+            ...currentManifest,
+            shots: currentManifest.shots.map((s) =>
+              s.id === shotId ? { ...s, activeVideoTakeId: takeId } : s,
+            ),
+          };
+          fs.writeFileSync(manifestDiskPath, JSON.stringify(currentManifest, null, 2) + '\n');
+          lockedAt = null;
+        });
+        sendJson(res, 200, { ok: true, ...buildPublicState() });
+        return;
+      }
+
+      if (req.method === 'POST' && /^\/api\/shot\/[^/]+\/generate-video$/.test(pathname)) {
+        const shotId = decodeURIComponent(pathname.split('/')[3] ?? '');
+        const body = await readJsonBody(req);
+        const genId = String(body.generatorId ?? '');
+        const chosenGen = (options.videoGenerators ?? []).find((g) => g.id === genId);
+        if (!chosenGen) {
+          sendJson(res, 400, { ok: false, error: `Unknown generatorId "${genId}"` });
+          return;
+        }
+        const shotObj = currentManifest.shots.find((s) => s.id === shotId);
+        if (!shotObj) {
+          sendJson(res, 404, { ok: false, error: `Unknown shotId "${shotId}"` });
+          return;
+        }
+        const prompt = String(body.prompt ?? shotObj.videoPrompt ?? '').trim();
+        if (!prompt) {
+          sendJson(res, 400, { ok: false, error: 'Video prompt must not be empty.' });
+          return;
+        }
+        const durationSec =
+          typeof body.durationSec === 'number'
+            ? body.durationSec
+            : (chosenGen.defaultDurationSec ?? 12);
+        const t0 = Date.now();
+        const genRes = await chosenGen.adapter.generate({
+          shotId,
+          prompt,
+          outDir: path.join(options.workDir, 'video'),
+          durationSec,
+        });
+        const newTakeId = chosenGen.id;
+        await runSerialized(async () => {
+          currentManifest = {
+            ...currentManifest,
+            shots: currentManifest.shots.map((s) => {
+              if (s.id !== shotId) return s;
+              const existing = [...(s.videoTakes ?? [])];
+              const newTake: ShotVideoTakeSpec = {
+                id: newTakeId,
+                label: chosenGen.label,
+                file: genRes.fileName,
+                badge: chosenGen.badge ?? `${durationSec}s`,
+              };
+              const idx = existing.findIndex((t) => t.id === newTakeId);
+              if (idx >= 0) existing[idx] = { ...existing[idx], ...newTake };
+              else existing.unshift(newTake);
+              return {
+                ...s,
+                videoPrompt: prompt,
+                videoTakes: existing,
+                activeVideoTakeId: newTakeId,
+              };
+            }),
+          };
+          fs.writeFileSync(manifestDiskPath, JSON.stringify(currentManifest, null, 2) + '\n');
+          lockedAt = null;
+        });
+        sendJson(res, 200, {
+          ok: true,
+          elapsedMs: Date.now() - t0,
+          generatedFile: genRes.fileName,
+          cached: genRes.cached,
+          ...buildPublicState(),
+        });
         return;
       }
 
@@ -620,6 +791,74 @@ function renderStudioHtml(initialState: unknown): string {
     background: #06080d;
     min-height: 0;
     border-right: 1px solid var(--border);
+  }
+  .take-switch-bar {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 14px;
+    background: #0b101b;
+    border-bottom: 1px solid var(--border);
+    min-height: 36px;
+    flex-wrap: wrap;
+  }
+  .take-switch-bar.visible { display: flex; }
+  .take-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .take-lbl {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-dim);
+    margin-right: 2px;
+  }
+  .take-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    color: var(--text-dim);
+    font-size: 11.5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .take-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .take-btn.active {
+    background: var(--purple-soft);
+    border-color: var(--purple);
+    color: #fff;
+    font-weight: 600;
+  }
+  .take-badge {
+    font-size: 10px;
+    font-family: var(--font-mono);
+    padding: 0 4px;
+    border-radius: 3px;
+    background: rgba(129, 140, 248, 0.2);
+    color: #c7d2fe;
+  }
+  .speed-mode-btn {
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    color: var(--cyan);
+    font-size: 11px;
+    font-family: var(--font-mono);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .speed-mode-btn.raw-speed {
+    border-color: var(--amber);
+    color: #fcd34d;
+    background: var(--amber-soft);
   }
   .monitor-stage-wrap {
     flex: 1;
@@ -1178,6 +1417,10 @@ function renderStudioHtml(initialState: unknown): string {
 
   <section class="nle-upper">
     <div class="monitor-pane">
+      <div class="take-switch-bar" id="takeSwitchBar">
+        <div class="take-pills" id="takePills"></div>
+        <button class="speed-mode-btn" id="speedModeBtn" title="切换口播锚点变速对齐与 1.0x 原片直看">🔗 口播锚点对齐</button>
+      </div>
       <div class="monitor-stage-wrap">
         <canvas id="programCanvas" width="1280" height="720"></canvas>
       </div>
@@ -1262,6 +1505,7 @@ function renderStudioHtml(initialState: unknown): string {
 
 <div class="toast-banner" id="toastBanner"></div>
 <audio id="voAudio" preload="auto"></audio>
+<video id="brollVideo" muted playsinline preload="auto" style="display:none;"></video>
 
 <script>
 (() => {
@@ -1276,14 +1520,123 @@ function renderStudioHtml(initialState: unknown): string {
   let isDirty = false;
   let isScrubbing = false;
   let activeAudioShotId = null;
+  let activeVideoSrc = '';
+  let rawVideoSpeedMode = false;
   let lastRafTs = performance.now();
 
   // Editable draft copy of clauses per shotId
   const drafts = new Map();
 
   const audioEl = document.getElementById('voAudio');
+  const videoEl = document.getElementById('brollVideo');
   const canvas = document.getElementById('programCanvas');
   const ctx = canvas.getContext('2d');
+
+  function getActiveVideoTake(mShot) {
+    if (!mShot) return null;
+    const takes = Array.isArray(mShot.videoTakes) ? mShot.videoTakes : [];
+    if (takes.length > 0) {
+      if (mShot.activeVideoTakeId) {
+        const hit = takes.find((tk) => tk.id === mShot.activeVideoTakeId);
+        if (hit) return hit;
+      }
+      return takes[0];
+    }
+    if (mShot.assetPath) {
+      const parts = String(mShot.assetPath).split('/');
+      return { id: 'asset', label: 'AI 视频镜头', file: parts[parts.length - 1] };
+    }
+    return null;
+  }
+
+  function mapShotToVideoSec(localShotSec, shotDurSec, videoDurSec, anchorsAbs, shotStartSec, timeAnchors) {
+    const safeShot = Math.max(0.1, shotDurSec || 1);
+    const safeVid = Math.max(0.1, videoDurSec || 10);
+    const t = Math.max(0, Math.min(safeShot, localShotSec));
+    if (rawVideoSpeedMode) {
+      return { videoTimeSec: t % safeVid, playbackRate: 1.0 };
+    }
+    const knots = [{ s: 0, v: 0 }];
+    if (Array.isArray(timeAnchors)) {
+      for (const ta of timeAnchors) {
+        const p = Math.max(0, Math.min(1, Number(ta.videoProgress || 0)));
+        let sVal;
+        if (ta.anchor === 'start') sVal = 0;
+        else if (ta.anchor === 'end') sVal = safeShot;
+        else if (anchorsAbs && typeof anchorsAbs[ta.anchor] === 'number') {
+          sVal = anchorsAbs[ta.anchor] - shotStartSec;
+        }
+        if (typeof sVal === 'number' && sVal > 0.05 && sVal < safeShot - 0.05) {
+          knots.push({ s: sVal, v: p * safeVid });
+        }
+      }
+    }
+    knots.push({ s: safeShot, v: safeVid });
+    knots.sort((a, b) => a.s - b.s);
+    const clean = [knots[0]];
+    for (let i = 1; i < knots.length; i++) {
+      const prev = clean[clean.length - 1];
+      if (knots[i].s > prev.s + 0.04 && knots[i].v >= prev.v) clean.push(knots[i]);
+    }
+    if (clean[clean.length - 1].s < safeShot) clean.push({ s: safeShot, v: safeVid });
+    for (let i = 0; i < clean.length - 1; i++) {
+      const a = clean[i], b = clean[i + 1];
+      if (t <= b.s || i === clean.length - 2) {
+        const ds = Math.max(0.04, b.s - a.s);
+        const dv = Math.max(0, b.v - a.v);
+        const u = Math.max(0, Math.min(1, (t - a.s) / ds));
+        const vSec = Math.max(0, Math.min(safeVid - 0.02, a.v + u * dv));
+        const rate = Math.max(0.25, Math.min(2.5, dv / ds || 1));
+        return { videoTimeSec: vSec, playbackRate: rate };
+      }
+    }
+    return { videoTimeSec: (t / safeShot) * safeVid, playbackRate: Math.max(0.25, Math.min(2.5, safeVid / safeShot)) };
+  }
+
+  function syncVideoToPlayhead(forceSeek = false) {
+    const shot = getShotAtTime(playheadSec);
+    if (!shot) return;
+    const mShot = state.manifest.shots[shot.index];
+    const take = getActiveVideoTake(mShot);
+    if (!take || !take.file) {
+      if (!videoEl.paused) videoEl.pause();
+      return;
+    }
+    const wantSrc = '/video/' + encodeURIComponent(take.file);
+    const localSec = Math.max(0, playheadSec - shot.shotStartSec);
+    if (activeVideoSrc !== wantSrc) {
+      activeVideoSrc = wantSrc;
+      videoEl.src = wantSrc;
+      videoEl.load();
+    }
+    const vidDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0.2 ? videoEl.duration : 12;
+    const mapped = mapShotToVideoSec(
+      localSec,
+      shot.shotDurSec,
+      vidDur,
+      shot.anchors,
+      shot.shotStartSec,
+      take.timeAnchors,
+    );
+    if (Math.abs((videoEl.playbackRate || 1) - mapped.playbackRate) > 0.04) {
+      try { videoEl.playbackRate = mapped.playbackRate; } catch {}
+    }
+    const driftLimit = isPlaying ? 0.28 : 0.04;
+    if (
+      !videoEl.seeking &&
+      videoEl.readyState >= 1 &&
+      (forceSeek || Math.abs(videoEl.currentTime - mapped.videoTimeSec) > driftLimit)
+    ) {
+      try { videoEl.currentTime = mapped.videoTimeSec; } catch {}
+    }
+    if (isPlaying && !isScrubbing) {
+      if (videoEl.paused && videoEl.readyState >= 2) {
+        videoEl.play().catch(() => {});
+      }
+    } else if (!videoEl.paused) {
+      videoEl.pause();
+    }
+  }
 
   function syncDraftsFromManifest(forceShotId) {
     for (const s of state.manifest.shots) {
@@ -1391,6 +1744,7 @@ function renderStudioHtml(initialState: unknown): string {
     if (opts.seekAudio !== false) {
       syncAudioToPlayhead(true);
     }
+    syncVideoToPlayhead(true);
     updatePlayheadDom();
   }
 
@@ -1402,7 +1756,7 @@ function renderStudioHtml(initialState: unknown): string {
     document.getElementById('smpteReadout').innerHTML =
       formatSmpte(playheadSec, fps) + ' <span>/ ' + formatSmpte(state.timeline.totalDurationSec, fps) + '</span>';
 
-    if (isPlaying) {
+    if (isPlaying || playheadSec > 0) {
       const sc = document.getElementById('tlScroll');
       const viewLeft = sc.scrollLeft;
       const viewRight = viewLeft + sc.clientWidth;
@@ -1470,7 +1824,56 @@ function renderStudioHtml(initialState: unknown): string {
       : '⚡ 当场重录 ' + shot.id;
   }
 
+  async function selectVideoTake(shotId, takeId) {
+    const mShot = state.manifest.shots.find((s) => s.id === shotId);
+    if (mShot) mShot.activeVideoTakeId = takeId;
+    renderTakeSwitchBar();
+    syncVideoToPlayhead(true);
+    try {
+      const res = await fetch('/api/shot/' + encodeURIComponent(shotId) + '/select-take', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ takeId }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        state = data;
+        renderTopBar();
+        renderTakeSwitchBar();
+        syncVideoToPlayhead(true);
+      }
+    } catch {}
+  }
+
+  function renderTakeSwitchBar() {
+    const bar = document.getElementById('takeSwitchBar');
+    const pills = document.getElementById('takePills');
+    const speedBtn = document.getElementById('speedModeBtn');
+    const mShot = state.manifest.shots[selectedShotIdx];
+    const takes = Array.isArray(mShot?.videoTakes) ? mShot.videoTakes : [];
+    if (!mShot || takes.length === 0) {
+      bar.classList.remove('visible');
+      return;
+    }
+    bar.classList.add('visible');
+    pills.innerHTML = '<span class="take-lbl">🎬 本镜画面源 A/B 对比:</span>';
+    const activeTake = getActiveVideoTake(mShot);
+    for (const tk of takes) {
+      const b = document.createElement('button');
+      b.className = 'take-btn' + (activeTake && activeTake.id === tk.id ? ' active' : '');
+      b.innerHTML =
+        '<span>' + (tk.file ? '🎞 ' : '📐 ') + tk.label + '</span>' +
+        (tk.badge ? '<span class="take-badge">' + tk.badge + '</span>' : '');
+      b.onclick = () => selectVideoTake(mShot.id, tk.id);
+      pills.appendChild(b);
+    }
+    speedBtn.style.display = activeTake && activeTake.file ? 'inline-block' : 'none';
+    speedBtn.className = 'speed-mode-btn' + (rawVideoSpeedMode ? ' raw-speed' : '');
+    speedBtn.textContent = rawVideoSpeedMode ? '🎞 1.0x 原片直看' : '🔗 口播锚点对齐';
+  }
+
   function renderInspector() {
+    renderTakeSwitchBar();
     const tabs = document.getElementById('shotTabs');
     tabs.innerHTML = '';
     state.manifest.shots.forEach((s, idx) => {
@@ -1792,7 +2195,52 @@ function renderStudioHtml(initialState: unknown): string {
       shot.id + ' · 当前触发锚点: ' + latestAnchor;
 
     ctx.save();
-    if (shot.visualMode === 'document-highlight' || shot.id === 'shot-01') {
+    const activeTake = getActiveVideoTake(mShot);
+    const hasReadyVideo = Boolean(
+      activeTake &&
+      activeTake.file &&
+      videoEl.readyState >= 2 &&
+      videoEl.videoWidth > 0,
+    );
+    if (hasReadyVideo) {
+      ctx.drawImage(videoEl, 0, 0, W, H);
+      const btmGrad = ctx.createLinearGradient(0, H - 140, 0, H);
+      btmGrad.addColorStop(0, 'rgba(4, 7, 13, 0)');
+      btmGrad.addColorStop(1, 'rgba(4, 7, 13, 0.76)');
+      ctx.fillStyle = btmGrad;
+      ctx.fillRect(0, H - 140, W, 140);
+
+      if (shot.id === 'shot-03') {
+        const pStart = anchors.pull ?? (shot.shotEndSec - 2.0);
+        const pullProg = t < pStart ? 0 : Math.min(1, (t - pStart) / 1.1);
+        if (pullProg > 0.25) {
+          ctx.globalAlpha = Math.min(1, (pullProg - 0.25) / 0.4);
+          ctx.fillStyle = 'rgba(6, 78, 59, 0.86)';
+          ctx.beginPath(); ctx.roundRect(W - 352, 24, 324, 42, 8); ctx.fill();
+          ctx.strokeStyle = '#34d399';
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+          ctx.fillStyle = '#6ee7b7';
+          ctx.font = '700 17px ' + getComputedStyle(document.body).fontFamily;
+          ctx.textAlign = 'center';
+          ctx.fillText('✓ 零阻碍缩回一点 · 三维球面', W - 190, 51);
+        }
+      } else if (shot.id === 'shot-04') {
+        const cAlpha = revealAlpha('collar');
+        if (cAlpha > 0.1) {
+          ctx.globalAlpha = cAlpha;
+          ctx.fillStyle = 'rgba(76, 5, 25, 0.86)';
+          ctx.beginPath(); ctx.roundRect(W - 352, 24, 324, 42, 8); ctx.fill();
+          ctx.strokeStyle = '#f43f5e';
+          ctx.lineWidth = 1.8;
+          ctx.stroke();
+          ctx.fillStyle = '#fda4af';
+          ctx.font = '700 17px ' + getComputedStyle(document.body).fontFamily;
+          ctx.textAlign = 'center';
+          ctx.fillText('✕ 卡死在实心环壁 · 拓扑不同', W - 190, 51);
+        }
+      }
+    } else if (shot.visualMode === 'document-highlight' || shot.id === 'shot-01') {
       // Vox-style arXiv paper zoom + amber highlighter sweeps gated by @{author}, @{pages}, @{lean}
       const pushZoom = 1 + 0.035 * Math.min(1, Math.max(0, (t - shot.shotStartSec) / shot.shotDurSec));
       ctx.translate(W / 2, H / 2 - 20);
@@ -2001,14 +2449,17 @@ function renderStudioHtml(initialState: unknown): string {
     ctx.restore();
 
     // Top-left Studio Monitor Safe-Zone Pill
-    ctx.fillStyle = 'rgba(9, 13, 22, 0.76)';
-    ctx.beginPath(); ctx.roundRect(28, 24, 320, 38, 8); ctx.fill();
+    const takeTag = activeTake && activeTake.file ? ' · ' + activeTake.label : '';
+    const pillText = (isPlaying ? 'PLAY · ' : 'PREVIEW · ') + shot.id.toUpperCase() + takeTag + ' · 60FPS';
+    ctx.font = '600 15px monospace';
+    const pillW = Math.max(300, Math.ceil(ctx.measureText(pillText).width + 54));
+    ctx.fillStyle = 'rgba(9, 13, 22, 0.78)';
+    ctx.beginPath(); ctx.roundRect(28, 24, pillW, 38, 8); ctx.fill();
     ctx.fillStyle = isPlaying ? '#f43f5e' : '#38bdf8';
     ctx.beginPath(); ctx.arc(48, 43, 6, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = '#e2e8f0';
-    ctx.font = '600 15px monospace';
     ctx.textAlign = 'left';
-    ctx.fillText((isPlaying ? 'PLAY · ' : 'PREVIEW · ') + shot.id.toUpperCase() + ' · 60FPS', 64, 48);
+    ctx.fillText(pillText, 64, 48);
 
     // Single-Row Cinema Subtitle with 86% broadcast safe-zone brackets & auto-fit clamp
     const safeMarginX = 90; // 86% safe width = 1100px out of 1280px
@@ -2080,6 +2531,7 @@ function renderStudioHtml(initialState: unknown): string {
       updatePlayheadDom();
     }
 
+    syncVideoToPlayhead(false);
     drawProgramMonitor(playheadSec);
     requestAnimationFrame(tick);
   }
@@ -2090,11 +2542,13 @@ function renderStudioHtml(initialState: unknown): string {
     btn.textContent = isPlaying ? '⏸ 暂停 (Space)' : '▶ 播放 (Space)';
     if (!isPlaying) {
       audioEl.pause();
+      videoEl.pause();
     } else {
       if (playheadSec >= state.timeline.totalDurationSec - 0.05) {
         playheadSec = 0;
       }
       syncAudioToPlayhead(true);
+      syncVideoToPlayhead(true);
     }
   }
 
@@ -2195,6 +2649,12 @@ function renderStudioHtml(initialState: unknown): string {
   document.getElementById('loopShotBtn').onclick = (ev) => {
     loopSingleShot = !loopSingleShot;
     ev.currentTarget.classList.toggle('active-toggle', loopSingleShot);
+  };
+  document.getElementById('speedModeBtn').onclick = () => {
+    rawVideoSpeedMode = !rawVideoSpeedMode;
+    renderTakeSwitchBar();
+    syncVideoToPlayhead(true);
+    showToast(rawVideoSpeedMode ? '已切至 1.0x 原片直看模式' : '已切至口播锚点对齐模式');
   };
   document.getElementById('resynthBtn').onclick = resynthesizeCurrentShot;
   document.getElementById('addClauseBtn').onclick = () => {

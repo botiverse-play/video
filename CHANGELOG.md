@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 (2026-12-06)
+
+- **Async AI Video Task Adapter & Anchor-Locked Time Warping (`@holtjs/video/video-gen`)**:
+  - Added `createAsyncTaskVideoAdapter()`, `computeShotVideoHash()`, and `mapShotTimeToVideoTime()` for content-addressed async `submit -> poll -> download` B-roll video generation and piecewise-linear synchronization of normalized `[0..1]` video beats to spoken `@{anchor}` timestamps.
+- **Multi-Take `<video>` B-Roll Playback & A/B Switcher in NLE Studio (`@holtjs/video/studio`)**:
+  - Added HTTP `206 Partial Content` `/video/` byte-range streaming, `POST /api/shot/:id/select-take`, `POST /api/shot/:id/generate-video`, and hardware-accelerated `<video>` compositing inside the 60fps Program Monitor with live A/B take comparison and `1.0x` native-speed inspection mode.
+
 ## 0.2.1 (2026-12-06)
 
 - **Decoupled Continuous TTS Breath Sentences from Single-Row Cinema Subtitles (`splitIntoRhythmicSubtitleCues`)**:

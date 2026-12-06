@@ -8,3 +8,5 @@
 - `@holtjs/video/tts`: `createJsonRestTtsAdapter`, `createDeterministicToneTtsAdapter`, `createPassthroughWordAligner`
 - `@holtjs/video/pipeline`: `runVideoAudioPipeline`, `computeShotAudioHash`, `promoteImmutableRelease`
 - `@holtjs/video/workbench`: `exportReviewWorkbench`
+- `@holtjs/video/studio`: `createVideoStudioServer`
+- `@holtjs/video/video-gen`: `createAsyncTaskVideoAdapter`, `computeShotVideoHash`, `mapShotTimeToVideoTime`

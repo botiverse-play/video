@@ -7,8 +7,10 @@ import {
   VoiceProfileMismatchError,
   compileVideoScript,
   createDeterministicToneTtsAdapter,
+  createVideoStudioServer,
   defineVideoProject,
   exportReviewWorkbench,
+  mapShotTimeToVideoTime,
   promoteImmutableRelease,
   runVideoAudioPipeline,
   validateStoryboardAttention,
@@ -360,6 +362,107 @@ test('runVideoAudioPipeline caches unchanged shots via SHA-256, exports HTML rev
       /already exists and is non-empty/,
     );
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('mapShotTimeToVideoTime locks normalized video beats to spoken anchors and Studio serves HTTP 206 video + A/B take selection', async () => {
+  const mappedStart = mapShotTimeToVideoTime(
+    0,
+    28,
+    12,
+    { walk: 16, pull: 21 },
+    [
+      { anchor: 'walk', videoProgress: 0.35 },
+      { anchor: 'pull', videoProgress: 0.7 },
+    ],
+  );
+  assert.equal(mappedStart.videoTimeSec, 0);
+
+  const mappedWalk = mapShotTimeToVideoTime(
+    16,
+    28,
+    12,
+    { walk: 16, pull: 21 },
+    [
+      { anchor: 'walk', videoProgress: 0.35 },
+      { anchor: 'pull', videoProgress: 0.7 },
+    ],
+  );
+  assert.ok(Math.abs(mappedWalk.videoTimeSec - 4.2) < 1e-6);
+
+  const mappedPull = mapShotTimeToVideoTime(
+    21,
+    28,
+    12,
+    { walk: 16, pull: 21 },
+    [
+      { anchor: 'walk', videoProgress: 0.35 },
+      { anchor: 'pull', videoProgress: 0.7 },
+    ],
+  );
+  assert.ok(Math.abs(mappedPull.videoTimeSec - 8.4) < 1e-6);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'holt-video-studio-ab-'));
+  const vidDir = path.join(tmpDir, 'video');
+  fs.mkdirSync(vidDir, { recursive: true });
+  fs.writeFileSync(path.join(vidDir, 'take-a.mp4'), Buffer.alloc(4096, 0x42));
+  fs.writeFileSync(path.join(vidDir, 'take-b.mp4'), Buffer.alloc(4096, 0x24));
+
+  const studio = await createVideoStudioServer({
+    workDir: tmpDir,
+    accessKey: 'testkey1234567890',
+    voices: [
+      {
+        profile: { id: 'v1', label: 'Voice 1', providerVoiceId: 'v1', gender: 'male' },
+        tts: createDeterministicToneTtsAdapter({ fundamentalHz: 120 }),
+        audioExtension: 'wav',
+      },
+    ],
+    initialManifest: defineVideoProject({
+      slug: 'ab-test',
+      title: 'A/B Take Studio Test',
+      version: 'v1',
+      voiceProfile: { id: 'v1', label: 'Voice 1', providerVoiceId: 'v1', gender: 'male' },
+      shots: [
+        {
+          id: 'shot-03',
+          act: 1,
+          visualMode: 'clean-broll',
+          kind: 'b-roll-callout',
+          clauses: ['小蚂蚁在脚边钉桩，@{walk!}拖着长绳走圈，@{pull!}抽紧缩回一点'],
+          videoTakes: [
+            { id: 'take-a', label: 'Model A', file: 'take-a.mp4' },
+            { id: 'take-b', label: 'Model B', file: 'take-b.mp4' },
+            { id: 'diagram', label: '3D Diagram' },
+          ],
+          activeVideoTakeId: 'take-a',
+        },
+      ],
+    }),
+  });
+
+  try {
+    const base = `http://${studio.host}:${studio.port}`;
+    const headers = { 'x-studio-key': studio.accessKey, 'Content-Type': 'application/json' };
+
+    const rangeRes = await fetch(`${base}/video/take-a.mp4`, {
+      headers: { 'x-studio-key': studio.accessKey, Range: 'bytes=0-127' },
+    });
+    assert.equal(rangeRes.status, 206);
+    const chunk = await rangeRes.arrayBuffer();
+    assert.equal(chunk.byteLength, 128);
+
+    const selRes = await fetch(`${base}/api/shot/shot-03/select-take`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ takeId: 'take-b' }),
+    });
+    assert.equal(selRes.status, 200);
+    const selData = (await selRes.json()) as any;
+    assert.equal(selData.manifest.shots[0].activeVideoTakeId, 'take-b');
+  } finally {
+    await studio.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

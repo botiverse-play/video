@@ -68,6 +68,26 @@ export function normalizeShotClause(input: ShotClauseInput): ShotClauseSpec {
     : { text: input.text, pauseAfterSec: Math.max(0, input.pauseAfterSec ?? 0) };
 }
 
+export interface ShotVideoTimeAnchor {
+  /** Spoken `@{anchor}` ID (`'start'`, `'end'`, or a named clause anchor such as `'walk'`). */
+  readonly anchor: string;
+  /** Normalized progress `[0..1]` inside the video asset that coincides with that spoken anchor. */
+  readonly videoProgress: number;
+}
+
+export interface ShotVideoTakeSpec {
+  /** Stable take identifier within the shot (e.g. `'model-a'`, `'model-b'`, `'diagram'`). */
+  readonly id: string;
+  /** Display label shown in the Studio A/B switcher bar. */
+  readonly label: string;
+  /** Relative video filename inside `<workDir>/video/` (omit for procedural Stage/Canvas diagram mode). */
+  readonly file?: string;
+  /** Optional short badge shown inside the switcher button (e.g. `'12s · 720p'`). */
+  readonly badge?: string;
+  /** Optional piecewise anchor-to-video-progress keyframes locking visual beats to spoken `@{anchor}` cues. */
+  readonly timeAnchors?: readonly ShotVideoTimeAnchor[];
+}
+
 export interface ShotSpec {
   /** Stable shot identifier (e.g. `'shot-01'`). */
   readonly id: string;
@@ -93,6 +113,12 @@ export interface ShotSpec {
   readonly elements?: readonly StoryboardElementSpec[];
   /** Optional external B-roll or pre-rendered video asset path/key for `'clean-broll'` / `'document-highlight'`. */
   readonly assetPath?: string;
+  /** Optional visual prompt used by async video generation adapters. */
+  readonly videoPrompt?: string;
+  /** Optional candidate A/B video takes selectable inside `@holtjs/video/studio`. */
+  readonly videoTakes?: readonly ShotVideoTakeSpec[];
+  /** Currently active `ShotVideoTakeSpec.id` (`defaults` to the first take with a `file`, or `'diagram'`). */
+  readonly activeVideoTakeId?: string;
 }
 
 export interface CognitiveBudgetOptions {
