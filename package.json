@@ -1,9 +1,9 @@
 {
   "name": "@holtjs/video",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "packageManager": "pnpm@10.34.9",
-  "description": "Deterministic programmable video production pipeline, voice acoustic F0 & 3B1B/Vox cognitive-load gates, content-addressed TTS/subtitle DAG, and interactive HTML review workbench on top of @holtjs/stage.",
+  "description": "Deterministic programmable video production pipeline, voice acoustic F0 & 3B1B/Vox cognitive-load gates, content-addressed TTS/subtitle DAG, and live nonlinear Web NLE Studio on top of @holtjs/stage.",
   "license": "Apache-2.0",
   "author": "Botiverse, Inc.",
   "homepage": "https://holt.js.org",
@@ -44,7 +44,8 @@
     "./gates": "./src/gates.ts",
     "./tts": "./src/tts.ts",
     "./pipeline": "./src/pipeline.ts",
-    "./workbench": "./src/workbench.ts"
+    "./workbench": "./src/workbench.ts",
+    "./studio": "./src/studio.ts"
   },
   "files": [
     "src",

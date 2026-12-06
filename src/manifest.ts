@@ -53,6 +53,21 @@ export interface StoryboardElementSpec {
   readonly floatingOverlay?: boolean;
 }
 
+export interface ShotClauseSpec {
+  /** Annotated clause text (`<Display | spoken>`, `< | [sighs]>`, and `@{anchor!}` supported). */
+  readonly text: string;
+  /** Optional deterministic post-clause silence hold in seconds spliced into the audio track (`0..5s`). */
+  readonly pauseAfterSec?: number;
+}
+
+export type ShotClauseInput = string | ShotClauseSpec;
+
+export function normalizeShotClause(input: ShotClauseInput): ShotClauseSpec {
+  return typeof input === 'string'
+    ? { text: input, pauseAfterSec: 0 }
+    : { text: input.text, pauseAfterSec: Math.max(0, input.pauseAfterSec ?? 0) };
+}
+
 export interface ShotSpec {
   /** Stable shot identifier (e.g. `'shot-01'`). */
   readonly id: string;
@@ -72,8 +87,8 @@ export interface ShotSpec {
   readonly postHoldSec?: number;
   /** Outgoing timeline-preserving `xfade` transition (`preserveCutTimings: true`). */
   readonly transition?: VideoCutTransition | null;
-  /** Ordered spoken/annotated narration clauses (`<Display | spoken>` and `@{anchor!}` supported). */
-  readonly clauses: readonly string[];
+  /** Ordered spoken/annotated narration clauses (`string` or `{ text, pauseAfterSec }`). */
+  readonly clauses: readonly ShotClauseInput[];
   /** Declarative visual elements audited by `validateStoryboardAttention`. */
   readonly elements?: readonly StoryboardElementSpec[];
   /** Optional external B-roll or pre-rendered video asset path/key for `'clean-broll'` / `'document-highlight'`. */

@@ -22,7 +22,64 @@ export interface TtsSynthesizeResult {
 
 export interface TtsProviderAdapter {
   readonly id: string;
+  /** Whether the underlying TTS model natively interprets bracketed expressive tags (`[pause]`, `[sighs]`, `[curious]`). */
+  readonly supportsExpressiveTags?: boolean;
   synthesize(request: TtsSynthesizeRequest): Promise<TtsSynthesizeResult>;
+}
+
+const BRACKET_EXPRESSIVE_RE =
+  /\s*\[(pause|long pause|sighs?|chuckles?|laughs?|giggles?|curious|thoughtful|excited|whispers?|gasps?|happy|sad|serious|surprised|calm|hesitates?|clears throat)\]\s*/gi;
+
+/** Strip bracketed expressive tags when sending text to non-expressive TTS engines so tags are never read literally. */
+export function stripExpressiveTags(speechText: string): string {
+  return speechText.replace(BRACKET_EXPRESSIVE_RE, ' ').replace(/\s{2,}/g, ' ').trim();
+}
+
+/** Decode an audio file (`.wav` or `.mp3`) into `bins` normalized `[0..1]` RMS/peak envelope bars for NLE waveform tracks. */
+export function extractAudioWaveformPeaks(
+  audioPath: string,
+  bins = 160,
+  ffmpegPath = 'ffmpeg',
+): number[] {
+  const safeBins = Math.max(8, Math.min(2048, Math.round(bins)));
+  let pcm: Float32Array;
+  const raw = fs.readFileSync(audioPath);
+  if (detectAudioFormat(raw) === 'wav') {
+    pcm = decodeWavMonoPcm(raw).pcm;
+  } else {
+    const s16 = execFileSync(
+      ffmpegPath,
+      ['-v', 'error', '-t', '90', '-i', audioPath, '-ac', '1', '-ar', '8000', '-f', 's16le', 'pipe:1'],
+      { maxBuffer: 32 * 1024 * 1024 },
+    );
+    const n = Math.floor(s16.byteLength / 2);
+    pcm = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      pcm[i] = s16.readInt16LE(i * 2) / 32768;
+    }
+  }
+  if (pcm.length === 0) return new Array(safeBins).fill(0);
+  const out = new Array<number>(safeBins);
+  let maxVal = 0.001;
+  for (let b = 0; b < safeBins; b++) {
+    const i0 = Math.floor((b * pcm.length) / safeBins);
+    const i1 = Math.max(i0 + 1, Math.floor(((b + 1) * pcm.length) / safeBins));
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = i0; i < i1 && i < pcm.length; i++) {
+      const a = Math.abs(pcm[i]);
+      sumSq += a * a;
+      if (a > peak) peak = a;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, i1 - i0));
+    const v = 0.65 * rms + 0.35 * peak;
+    out[b] = v;
+    if (v > maxVal) maxVal = v;
+  }
+  for (let b = 0; b < safeBins; b++) {
+    out[b] = +(out[b] / maxVal).toFixed(3);
+  }
+  return out;
 }
 
 export interface WordAlignerInput {
@@ -68,6 +125,8 @@ export interface JsonRestTtsAdapterConfig {
   readonly transcodeWavToMp3?: boolean;
   /** Maximum retry attempts on transient 5xx / network errors (`default = 3`). */
   readonly maxRetries?: number;
+  /** Whether the endpoint natively interprets `[pause]`, `[sighs]`, `[curious]` tags (`default = false`). */
+  readonly supportsExpressiveTags?: boolean;
   /** Custom response parser for endpoints returning JSON envelopes (hex/base64 audio + word timestamps). */
   readonly parseResponse?: (response: Response) => Promise<JsonRestTtsParsedResponse>;
 }
@@ -131,9 +190,11 @@ export function createJsonRestTtsAdapter(
   }
   const textField = config.textField ?? 'text';
   const maxRetries = Math.max(1, config.maxRetries ?? 3);
+  const supportsExpressiveTags = config.supportsExpressiveTags ?? false;
 
   return {
     id: config.id,
+    supportsExpressiveTags,
     async synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult> {
       const token =
         typeof config.token === 'function' ? await config.token() : config.token;
@@ -141,9 +202,12 @@ export function createJsonRestTtsAdapter(
         throw new Error(`[${config.id}] Missing authentication token for TTS synthesis.`);
       }
 
+      const effectiveText = supportsExpressiveTags
+        ? req.speechText
+        : stripExpressiveTags(req.speechText);
       const payload: Record<string, unknown> = {
         ...(config.extraBody ?? {}),
-        [textField]: req.speechText,
+        [textField]: effectiveText,
         [config.voiceField]: req.profile.providerVoiceId,
       };
       if (config.speedField) {
@@ -300,6 +364,7 @@ export function createDeterministicToneTtsAdapter(
 
   return {
     id: options.id ?? 'deterministic-tone-tts',
+    supportsExpressiveTags: false,
     async synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult> {
       const f0 =
         typeof options.fundamentalHz === 'function'
@@ -308,7 +373,8 @@ export function createDeterministicToneTtsAdapter(
             (req.profile.gender === 'female' ? 232 : 122));
 
       const rate = req.profile.speechRate ?? 1.0;
-      const chunks = req.speechText
+      const cleanText = stripExpressiveTags(req.speechText);
+      const chunks = cleanText
         .split(/[，。！？；：、\s]+/)
         .map((s) => s.trim())
         .filter(Boolean);
@@ -397,6 +463,8 @@ export interface StreamingWsTtsAdapterConfig {
   readonly voiceField?: string;
   /** Output format produced by the stream (`default = 'mp3'`). */
   readonly format?: 'mp3' | 'wav';
+  /** Whether the streaming model natively interprets `[pause]`, `[sighs]`, `[curious]` tags (`default = true`). */
+  readonly supportsExpressiveTags?: boolean;
   /** Timeout per shot in milliseconds (`default = 45000`). */
   readonly timeoutMs?: number;
 }
@@ -412,9 +480,11 @@ export function createStreamingWsTtsAdapter(
   const voiceField = config.voiceField ?? 'voice';
   const outFormat = config.format ?? 'mp3';
   const timeoutMs = config.timeoutMs ?? 45000;
+  const supportsExpressiveTags = config.supportsExpressiveTags ?? true;
 
   return {
     id: config.id,
+    supportsExpressiveTags,
     async synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult> {
       const token =
         typeof config.token === 'function' ? await config.token() : config.token;

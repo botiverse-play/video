@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +18,7 @@ import {
   validateStoryboardAttention,
   verifyFactLedger,
   verifyVoiceAudioGate,
+  type CompiledClauseInfo,
   type StoryboardAttentionResult,
   type VoicePitchStats,
 } from './gates.ts';
@@ -26,6 +28,9 @@ import {
 } from './manifest.ts';
 import {
   createPassthroughWordAligner,
+  encodeMonoWavPcm16,
+  extractAudioWaveformPeaks,
+  measureAudioFileDurationSec,
   type TtsProviderAdapter,
   type WordAlignerAdapter,
 } from './tts.ts';
@@ -74,6 +79,16 @@ export type VideoJobEvent =
       readonly timestamp: string;
     };
 
+export interface ClauseTimelineEntry {
+  readonly index: number;
+  readonly raw: string;
+  readonly displayText: string;
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly pauseAfterSec: number;
+  readonly units: number;
+}
+
 export interface ShotTimelineEntry {
   readonly id: string;
   readonly index: number;
@@ -92,6 +107,8 @@ export interface ShotTimelineEntry {
   readonly voDurSec: number;
   readonly pitchStats: VoicePitchStats;
   readonly anchors: Readonly<Record<string, number>>;
+  readonly clauses?: readonly ClauseTimelineEntry[];
+  readonly waveformPeaks?: readonly number[];
   readonly transition: VideoCutTransition | null;
 }
 
@@ -138,23 +155,35 @@ export interface ComputeShotHashInput {
   readonly providerVoiceId: string;
   readonly speechRate: number;
   readonly speechText: string;
+  readonly pauses?: readonly number[];
 }
 
 /** Deterministic SHA-256 content address for incremental per-shot TTS & word-alignment caching. */
 export function computeShotAudioHash(input: ComputeShotHashInput): string {
   const normalized = input.speechText.replace(/\s+/g, ' ').trim();
+  const hasPauses = input.pauses?.some((p) => p >= 0.05) ?? false;
+  const payload: Record<string, unknown> = {
+    tts: input.ttsProviderId,
+    align: input.alignerId,
+    voice: input.providerVoiceId,
+    rate: input.speechRate,
+    text: normalized,
+  };
+  if (hasPauses && input.pauses) {
+    payload.pauses = input.pauses.map((p) => +p.toFixed(3));
+  }
   return createHash('sha256')
-    .update(
-      JSON.stringify({
-        tts: input.ttsProviderId,
-        align: input.alignerId,
-        voice: input.providerVoiceId,
-        rate: input.speechRate,
-        text: normalized,
-      }),
-    )
+    .update(JSON.stringify(payload))
     .digest('hex')
     .slice(0, 24);
+}
+
+interface ChunkTimingSpan {
+  readonly startClauseIndex: number;
+  readonly endClauseIndex: number;
+  readonly audioStartSec: number;
+  readonly audioEndSec: number;
+  readonly pauseAfterSec: number;
 }
 
 interface CachedShotMeta {
@@ -163,6 +192,92 @@ interface CachedShotMeta {
   readonly durationSec: number;
   readonly pitchStats: VoicePitchStats;
   readonly words: readonly EvidenceWord[];
+  readonly waveformPeaks?: readonly number[];
+  readonly chunkSpans?: readonly ChunkTimingSpan[];
+}
+
+function resolveEffectiveClausePause(
+  clause: CompiledClauseInfo,
+  supportsExpressiveTags: boolean,
+): number {
+  if (clause.pauseAfterSec >= 0.05) return +clause.pauseAfterSec.toFixed(3);
+  if (!supportsExpressiveTags) {
+    if (/\[long pause\]\s*$/i.test(clause.parsed.speechText)) return 0.75;
+    if (/\[pause\]\s*$/i.test(clause.parsed.speechText)) return 0.45;
+  }
+  return 0;
+}
+
+function spliceMultiChunkAudio(
+  parts: ReadonlyArray<{ readonly audioPath: string; readonly pauseAfterSec: number }>,
+  outputPath: string,
+  ffmpegPath = 'ffmpeg',
+  ffprobePath = 'ffprobe',
+): { readonly audioPath: string; readonly durationSec: number } {
+  const allWav = parts.every((p) => p.audioPath.toLowerCase().endsWith('.wav'));
+  if (allWav) {
+    const decoded = parts.map((p) => ({
+      ...decodeWavMonoPcm(fs.readFileSync(p.audioPath)),
+      pauseAfterSec: p.pauseAfterSec,
+    }));
+    const sr = decoded[0]?.sampleRate ?? 24000;
+    let totalSamples = 0;
+    for (const d of decoded) {
+      totalSamples += d.pcm.length + Math.round(d.pauseAfterSec * sr);
+    }
+    const merged = new Float32Array(Math.max(1, totalSamples));
+    let off = 0;
+    for (const d of decoded) {
+      merged.set(d.pcm, off);
+      off += d.pcm.length + Math.round(d.pauseAfterSec * sr);
+    }
+    const wavOut = outputPath.replace(/\.mp3$/i, '.wav');
+    fs.mkdirSync(path.dirname(wavOut), { recursive: true });
+    fs.writeFileSync(wavOut, encodeMonoWavPcm16(merged, sr));
+    return {
+      audioPath: wavOut,
+      durationSec: +(merged.length / sr).toFixed(4),
+    };
+  }
+
+  const args: string[] = ['-y', '-v', 'error'];
+  let inputCount = 0;
+  for (const p of parts) {
+    args.push('-i', p.audioPath);
+    inputCount++;
+    if (p.pauseAfterSec >= 0.05) {
+      args.push(
+        '-f',
+        'lavfi',
+        '-t',
+        p.pauseAfterSec.toFixed(3),
+        '-i',
+        'anullsrc=r=44100:cl=mono',
+      );
+      inputCount++;
+    }
+  }
+  const streamRefs = Array.from({ length: inputCount }, (_, idx) => `[${idx}:a]`).join('');
+  args.push(
+    '-filter_complex',
+    `${streamRefs}concat=n=${inputCount}:v=0:a=1[aout]`,
+    '-map',
+    '[aout]',
+    '-ar',
+    '44100',
+    '-ac',
+    '1',
+  );
+  if (outputPath.toLowerCase().endsWith('.mp3')) {
+    args.push('-c:a', 'libmp3lame', '-b:a', '160k');
+  }
+  args.push(outputPath);
+  fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+  execFileSync(ffmpegPath, args, { maxBuffer: 32 * 1024 * 1024 });
+  return {
+    audioPath: outputPath,
+    durationSec: measureAudioFileDurationSec(outputPath, ffprobePath),
+  };
 }
 
 export interface RunVideoAudioPipelineOptions {
@@ -191,11 +306,11 @@ export interface RunVideoAudioPipelineResult {
 
 /**
  * Execute Stages 1–4 of the deterministic `@holtjs/video` pipeline:
- * 1. `compileVideoScript` (paired quotes, `<Display | spoken>`, `@{anchor}` static check)
+ * 1. `compileVideoScript` (paired quotes, `<Display | spoken>`, expressive `[tags]`, `@{anchor}` static check)
  * 2. `verifyFactLedger` (independent primary-source ledger check)
  * 3. `validateStoryboardAttention` (3Blue1Brown × Vox progressive-disclosure & cognitive-load check)
- * 4. Content-addressed incremental TTS synthesis + mandatory `verifyVoiceAudioGate` (`F0` Hz check) + `10ms` word alignment
- * 5. Frame-quantized `VideoTimelineManifest` emission ready for human review (`exportReviewWorkbench`) & 60fps Stage rendering.
+ * 4. Content-addressed incremental TTS synthesis + deterministic `pauseAfterSec` silence splicing + `verifyVoiceAudioGate` (`F0` Hz) + `10ms` word alignment
+ * 5. Frame-quantized `VideoTimelineManifest` emission ready for NLE Studio (`createVideoStudioServer`) & 60fps Stage rendering.
  */
 export async function runVideoAudioPipeline(
   manifest: VideoProjectManifest,
@@ -211,6 +326,9 @@ export async function runVideoAudioPipeline(
   const height = manifest.height ?? 720;
   const speechRate = manifest.voiceProfile.speechRate ?? 1.0;
   const aligner = options.aligner ?? createPassthroughWordAligner();
+  const supportsExpressive = Boolean(options.tts.supportsExpressiveTags);
+  const ffmpegBin = options.ffmpegPath ?? 'ffmpeg';
+  const ffprobeBin = options.ffprobePath ?? 'ffprobe';
 
   // --- Stage 1: Static Script Compilation ---
   await emit({ type: 'stage_started', stage: 'script_compile', timestamp: nowIso() });
@@ -268,7 +386,7 @@ export async function runVideoAudioPipeline(
     timestamp: nowIso(),
   });
 
-  // --- Stage 3: Content-Addressed Incremental TTS + Acoustic Pitch Gate + Word Alignment ---
+  // --- Stage 3: Content-Addressed Incremental TTS + Pause Splicing + F0 Gate + Word Alignment ---
   await emit({ type: 'stage_started', stage: 'audio_synthesis', timestamp: nowIso() });
   const cacheDir = path.join(options.workDir, 'cache');
   const audioDir = path.join(options.workDir, 'audio');
@@ -289,6 +407,9 @@ export async function runVideoAudioPipeline(
     readonly contentHash: string;
     readonly pitchStats: VoicePitchStats;
     readonly words: readonly EvidenceWord[];
+    readonly waveformPeaks: readonly number[];
+    readonly chunkSpans?: readonly ChunkTimingSpan[];
+    readonly effectivePauses: readonly number[];
   }
 
   const trackResults: ShotTrackArtifact[] = new Array(compiled.shots.length);
@@ -299,12 +420,16 @@ export async function runVideoAudioPipeline(
       slice.map(async (cs, localIdx) => {
         const shotIdx = b + localIdx;
         const shotId = cs.shot.id;
+        const effectivePauses = cs.clauses.map((cl) =>
+          resolveEffectiveClausePause(cl, supportsExpressive),
+        );
         const hash = computeShotAudioHash({
           ttsProviderId: options.tts.id,
           alignerId: aligner.id,
           providerVoiceId: manifest.voiceProfile.providerVoiceId,
           speechRate,
           speechText: cs.parsed.speechText,
+          pauses: effectivePauses,
         });
 
         const metaPath = path.join(cacheDir, `${shotId}.${hash}.json`);
@@ -313,21 +438,30 @@ export async function runVideoAudioPipeline(
             const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as CachedShotMeta;
             const cachedAudioPath = path.join(audioDir, meta.audioFile);
             if (meta.hash === hash && fs.existsSync(cachedAudioPath)) {
-              // Still enforce acoustic gate against current profile bounds even on cache hit!
               verifyVoiceAudioGate(meta.pitchStats, manifest.voiceProfile, {
                 shotId,
                 throwOnError: true,
               });
+              const activePath = path.join(audioDir, `${shotId}${path.extname(cachedAudioPath)}`);
+              if (path.resolve(cachedAudioPath) !== path.resolve(activePath)) {
+                fs.copyFileSync(cachedAudioPath, activePath);
+              }
+              const peaks =
+                meta.waveformPeaks ??
+                extractAudioWaveformPeaks(activePath, 160, ffmpegBin);
               cacheHitCount++;
               completedCount++;
               trackResults[shotIdx] = {
                 index: shotIdx,
-                audioPath: cachedAudioPath,
+                audioPath: activePath,
                 durationSec: meta.durationSec,
                 cached: true,
                 contentHash: hash,
                 pitchStats: meta.pitchStats,
                 words: meta.words,
+                waveformPeaks: peaks,
+                chunkSpans: meta.chunkSpans,
+                effectivePauses,
               };
               await emit({
                 type: 'shot_audio_ready',
@@ -348,37 +482,148 @@ export async function runVideoAudioPipeline(
           }
         }
 
-        const requestedOut = path.join(audioDir, `${shotId}.${ext}`);
-        const ttsRes = await options.tts.synthesize({
-          shotId,
-          speechText: cs.parsed.speechText,
-          profile: manifest.voiceProfile,
-          outputPath: requestedOut,
-          ffmpegPath: options.ffmpegPath,
-          ffprobePath: options.ffprobePath,
-        });
+        // Partition clauses into contiguous spoken chunks separated by `effectivePauses[i] >= 0.05`
+        const groups: Array<{
+          startIdx: number;
+          endIdx: number;
+          speechText: string;
+          pauseAfterSec: number;
+        }> = [];
+        let curStart = 0;
+        for (let i = 0; i < cs.clauses.length; i++) {
+          const p = effectivePauses[i];
+          const isLast = i === cs.clauses.length - 1;
+          if (p >= 0.05 || isLast) {
+            const subSpeech = cs.clauses
+              .slice(curStart, i + 1)
+              .map((c) => c.parsed.speechText)
+              .join('，');
+            groups.push({
+              startIdx: curStart,
+              endIdx: i,
+              speechText: subSpeech,
+              pauseAfterSec: p,
+            });
+            curStart = i + 1;
+          }
+        }
 
-        // Mandatory Acoustic Pitch (`F0`) Gate right after synthesis!
+        const requestedOut = path.join(audioDir, `${shotId}.${ext}`);
+        let finalAudioPath: string;
+        let finalDurSec: number;
+        let finalWords: EvidenceWord[];
+        let chunkSpans: ChunkTimingSpan[] | undefined;
+
+        const needsSplice =
+          groups.length > 1 || (groups.length === 1 && groups[0].pauseAfterSec >= 0.05);
+
+        if (!needsSplice) {
+          const ttsRes = await options.tts.synthesize({
+            shotId,
+            speechText: cs.parsed.speechText,
+            profile: manifest.voiceProfile,
+            outputPath: requestedOut,
+            ffmpegPath: ffmpegBin,
+            ffprobePath: ffprobeBin,
+          });
+          finalAudioPath = ttsRes.audioPath;
+          finalDurSec = ttsRes.durationSec;
+          const aligned = await aligner.align({
+            shotId,
+            audioPath: ttsRes.audioPath,
+            speechText: cs.parsed.speechText,
+            durationSec: ttsRes.durationSec,
+            nativeWords: ttsRes.nativeWords,
+          });
+          finalWords = [...aligned];
+        } else {
+          const tempFiles: string[] = [];
+          const partSpecs: Array<{ audioPath: string; pauseAfterSec: number }> = [];
+          const mergedWords: EvidenceWord[] = [];
+          const spans: ChunkTimingSpan[] = [];
+          let offsetSec = 0;
+
+          try {
+            for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+              const g = groups[gIdx];
+              const tmpOut = path.join(audioDir, `${shotId}.__part${gIdx}.${ext}`);
+              const partRes = await options.tts.synthesize({
+                shotId: `${shotId}-p${gIdx}`,
+                speechText: g.speechText,
+                profile: manifest.voiceProfile,
+                outputPath: tmpOut,
+                ffmpegPath: ffmpegBin,
+                ffprobePath: ffprobeBin,
+              });
+              tempFiles.push(partRes.audioPath);
+              const partWords = await aligner.align({
+                shotId: `${shotId}-p${gIdx}`,
+                audioPath: partRes.audioPath,
+                speechText: g.speechText,
+                durationSec: partRes.durationSec,
+                nativeWords: partRes.nativeWords,
+              });
+              for (const w of partWords) {
+                mergedWords.push({
+                  text: w.text,
+                  startSec: +(w.startSec + offsetSec).toFixed(3),
+                  endSec: +(w.endSec + offsetSec).toFixed(3),
+                });
+              }
+              spans.push({
+                startClauseIndex: g.startIdx,
+                endClauseIndex: g.endIdx,
+                audioStartSec: +offsetSec.toFixed(4),
+                audioEndSec: +(offsetSec + partRes.durationSec).toFixed(4),
+                pauseAfterSec: g.pauseAfterSec,
+              });
+              partSpecs.push({
+                audioPath: partRes.audioPath,
+                pauseAfterSec: g.pauseAfterSec,
+              });
+              offsetSec += partRes.durationSec + g.pauseAfterSec;
+            }
+
+            const spliced = spliceMultiChunkAudio(
+              partSpecs,
+              requestedOut,
+              ffmpegBin,
+              ffprobeBin,
+            );
+            finalAudioPath = spliced.audioPath;
+            finalDurSec = spliced.durationSec;
+            finalWords = mergedWords;
+            chunkSpans = spans;
+          } finally {
+            for (const tf of tempFiles) {
+              fs.rmSync(tf, { force: true });
+            }
+          }
+        }
+
         const pitchGate = verifyVoiceAudioGate(
-          { audioPath: ttsRes.audioPath, ffmpegPath: options.ffmpegPath },
+          { audioPath: finalAudioPath, ffmpegPath: ffmpegBin },
           manifest.voiceProfile,
           { shotId, throwOnError: true },
         );
 
-        const words = await aligner.align({
-          shotId,
-          audioPath: ttsRes.audioPath,
-          speechText: cs.parsed.speechText,
-          durationSec: ttsRes.durationSec,
-          nativeWords: ttsRes.nativeWords,
-        });
+        const actualExt = path.extname(finalAudioPath);
+        const hashedAudioFile = `${shotId}.${hash}${actualExt}`;
+        const hashedAudioPath = path.join(audioDir, hashedAudioFile);
+        if (path.resolve(finalAudioPath) !== path.resolve(hashedAudioPath)) {
+          fs.copyFileSync(finalAudioPath, hashedAudioPath);
+        }
+
+        const waveformPeaks = extractAudioWaveformPeaks(finalAudioPath, 160, ffmpegBin);
 
         const meta: CachedShotMeta = {
           hash,
-          audioFile: path.basename(ttsRes.audioPath),
-          durationSec: ttsRes.durationSec,
+          audioFile: hashedAudioFile,
+          durationSec: finalDurSec,
           pitchStats: pitchGate.stats,
-          words,
+          words: finalWords,
+          waveformPeaks,
+          chunkSpans,
         };
         fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
 
@@ -386,18 +631,21 @@ export async function runVideoAudioPipeline(
         completedCount++;
         trackResults[shotIdx] = {
           index: shotIdx,
-          audioPath: ttsRes.audioPath,
-          durationSec: ttsRes.durationSec,
+          audioPath: finalAudioPath,
+          durationSec: finalDurSec,
           cached: false,
           contentHash: hash,
           pitchStats: pitchGate.stats,
-          words,
+          words: finalWords,
+          waveformPeaks,
+          chunkSpans,
+          effectivePauses,
         };
         await emit({
           type: 'shot_audio_ready',
           shotId,
           cached: false,
-          durationSec: ttsRes.durationSec,
+          durationSec: finalDurSec,
           medianPitchHz: pitchGate.stats.medianHz,
           completedShots: completedCount,
           totalShots: compiled.shots.length,
@@ -414,7 +662,7 @@ export async function runVideoAudioPipeline(
     timestamp: nowIso(),
   });
 
-  // --- Stage 4: Frame-Exact Timeline, Word Anchors & Single-Row Subtitle Cues ---
+  // --- Stage 4: Frame-Exact Timeline, Word Anchors, Pause Windows & Single-Row Subtitle Cues ---
   await emit({ type: 'stage_started', stage: 'timeline_compile', timestamp: nowIso() });
   let cursorSec = 0;
   const timelineShots: ShotTimelineEntry[] = [];
@@ -446,61 +694,150 @@ export async function runVideoAudioPipeline(
     const shotEndSec = +(cursorSec + shotDurSec).toFixed(4);
     const voStartSec = +(shotStartSec + leadInSec).toFixed(4);
 
-    const wrapped = cs.shot.clauses
-      .map((cl, idx) => `@{__c${idx}}${cl}@{/__c${idx}}`)
-      .join('，');
-    const wrappedParsed = parseAnnotatedScript(wrapped);
-
-    let wavFallback: { pcm: Float32Array; sampleRate: number } | undefined;
-    if (tr.words.length === 0 && tr.audioPath.toLowerCase().endsWith('.wav')) {
-      try {
-        wavFallback = decodeWavMonoPcm(fs.readFileSync(tr.audioPath));
-      } catch {
-        // Fallback to duration-weighted cumulative resolution
-      }
-    }
-
-    const resolved = resolveScriptAnchors(wrappedParsed, {
-      startSec: voStartSec,
-      durationSec: tr.durationSec,
-      evidenceWords: tr.words.length > 0 ? tr.words : undefined,
-      evidenceIsGlobal: false,
-      pcm: wavFallback?.pcm,
-      sampleRate: wavFallback?.sampleRate,
-    });
-
     const shotAnchors: Record<string, number> = {};
-    for (const a of Object.values(resolved.anchors)) {
-      if (a.id.startsWith('__c')) continue;
-      const s = +a.startSec.toFixed(3);
-      shotAnchors[a.id] = s;
-      globalAnchors[a.id] = {
-        id: a.id,
-        shotId: cs.shot.id,
-        startSec: s,
-        endSec: +a.endSec.toFixed(3),
-        frame: Math.round(s * fps),
-      };
-    }
+    const clauseEntries: ClauseTimelineEntry[] = [];
 
-    for (let idx = 0; idx < cs.clauses.length; idx++) {
-      const clauseInfo = cs.clauses[idx];
-      const win = resolved.window(`__c${idx}`);
-      const prevEnd =
-        allSubtitleCues.length > 0
-          ? allSubtitleCues[allSubtitleCues.length - 1].endSec
-          : 0;
-      const s0 = Math.max(voStartSec, prevEnd + 0.02, win.startSec);
-      const maxEnd = Math.min(shotEndSec - 0.08, voStartSec + tr.durationSec + 0.2);
-      const e0 = Math.min(maxEnd, Math.max(s0 + 0.35, win.endSec));
-      allSubtitleCues.push({
-        index: allSubtitleCues.length,
-        segmentIndex: i,
-        text: clauseInfo.displayClean,
-        startSec: +s0.toFixed(3),
-        endSec: +Math.max(s0 + 0.25, e0).toFixed(3),
-        units: clauseInfo.units,
+    if (tr.chunkSpans && tr.chunkSpans.length > 0) {
+      // Resolve each speech chunk independently within its exact spliced audio window `[audioStartSec, audioEndSec]`
+      // so inter-clause silence holds (`pauseAfterSec`) never distort word or subtitle timestamps!
+      for (const span of tr.chunkSpans) {
+        const subClauses = cs.clauses.slice(span.startClauseIndex, span.endClauseIndex + 1);
+        const wrappedChunk = subClauses
+          .map((cl) => `@{__c${cl.index}}${cl.annotated}@{/__c${cl.index}}`)
+          .join('，');
+        const chunkParsed = parseAnnotatedScript(wrappedChunk);
+        const chunkWords = tr.words
+          .filter(
+            (w) =>
+              w.startSec >= span.audioStartSec - 0.05 &&
+              w.startSec <= span.audioEndSec + 0.08,
+          )
+          .map((w) => ({
+            text: w.text,
+            startSec: Math.max(0, +(w.startSec - span.audioStartSec).toFixed(3)),
+            endSec: Math.max(0, +(w.endSec - span.audioStartSec).toFixed(3)),
+          }));
+        const chunkDur = Math.max(0.15, span.audioEndSec - span.audioStartSec);
+        const chunkGlobalStart = voStartSec + span.audioStartSec;
+        const resolved = resolveScriptAnchors(chunkParsed, {
+          startSec: chunkGlobalStart,
+          durationSec: chunkDur,
+          evidenceWords: chunkWords.length > 0 ? chunkWords : undefined,
+          evidenceIsGlobal: false,
+        });
+
+        for (const a of Object.values(resolved.anchors)) {
+          if (a.id.startsWith('__c')) continue;
+          const s = +a.startSec.toFixed(3);
+          shotAnchors[a.id] = s;
+          globalAnchors[a.id] = {
+            id: a.id,
+            shotId: cs.shot.id,
+            startSec: s,
+            endSec: +a.endSec.toFixed(3),
+            frame: Math.round(s * fps),
+          };
+        }
+
+        for (const cl of subClauses) {
+          const win = resolved.window(`__c${cl.index}`);
+          const prevEnd =
+            allSubtitleCues.length > 0
+              ? allSubtitleCues[allSubtitleCues.length - 1].endSec
+              : 0;
+          const s0 = Math.max(chunkGlobalStart, prevEnd + 0.02, win.startSec);
+          const chunkGlobalEnd = voStartSec + span.audioEndSec;
+          const e0 = Math.min(chunkGlobalEnd + 0.04, Math.max(s0 + 0.28, win.endSec));
+          const startRounded = +s0.toFixed(3);
+          const endRounded = +Math.max(s0 + 0.22, e0).toFixed(3);
+          const pauseAfter = tr.effectivePauses[cl.index] ?? 0;
+
+          allSubtitleCues.push({
+            index: allSubtitleCues.length,
+            segmentIndex: i,
+            text: cl.displayClean,
+            startSec: startRounded,
+            endSec: endRounded,
+            units: cl.units,
+          });
+          clauseEntries.push({
+            index: cl.index,
+            raw: cl.raw,
+            displayText: cl.displayClean,
+            startSec: startRounded,
+            endSec: endRounded,
+            pauseAfterSec: pauseAfter,
+            units: cl.units,
+          });
+        }
+      }
+    } else {
+      const wrapped = cs.clauses
+        .map((cl, idx) => `@{__c${idx}}${cl.annotated}@{/__c${idx}}`)
+        .join('，');
+      const wrappedParsed = parseAnnotatedScript(wrapped);
+
+      let wavFallback: { pcm: Float32Array; sampleRate: number } | undefined;
+      if (tr.words.length === 0 && tr.audioPath.toLowerCase().endsWith('.wav')) {
+        try {
+          wavFallback = decodeWavMonoPcm(fs.readFileSync(tr.audioPath));
+        } catch {
+          // Fallback to duration-weighted cumulative resolution
+        }
+      }
+
+      const resolved = resolveScriptAnchors(wrappedParsed, {
+        startSec: voStartSec,
+        durationSec: tr.durationSec,
+        evidenceWords: tr.words.length > 0 ? tr.words : undefined,
+        evidenceIsGlobal: false,
+        pcm: wavFallback?.pcm,
+        sampleRate: wavFallback?.sampleRate,
       });
+
+      for (const a of Object.values(resolved.anchors)) {
+        if (a.id.startsWith('__c')) continue;
+        const s = +a.startSec.toFixed(3);
+        shotAnchors[a.id] = s;
+        globalAnchors[a.id] = {
+          id: a.id,
+          shotId: cs.shot.id,
+          startSec: s,
+          endSec: +a.endSec.toFixed(3),
+          frame: Math.round(s * fps),
+        };
+      }
+
+      for (let idx = 0; idx < cs.clauses.length; idx++) {
+        const clauseInfo = cs.clauses[idx];
+        const win = resolved.window(`__c${idx}`);
+        const prevEnd =
+          allSubtitleCues.length > 0
+            ? allSubtitleCues[allSubtitleCues.length - 1].endSec
+            : 0;
+        const s0 = Math.max(voStartSec, prevEnd + 0.02, win.startSec);
+        const maxEnd = Math.min(shotEndSec - 0.08, voStartSec + tr.durationSec + 0.2);
+        const e0 = Math.min(maxEnd, Math.max(s0 + 0.35, win.endSec));
+        const startRounded = +s0.toFixed(3);
+        const endRounded = +Math.max(s0 + 0.25, e0).toFixed(3);
+        allSubtitleCues.push({
+          index: allSubtitleCues.length,
+          segmentIndex: i,
+          text: clauseInfo.displayClean,
+          startSec: startRounded,
+          endSec: endRounded,
+          units: clauseInfo.units,
+        });
+        clauseEntries.push({
+          index: idx,
+          raw: clauseInfo.raw,
+          displayText: clauseInfo.displayClean,
+          startSec: startRounded,
+          endSec: endRounded,
+          pauseAfterSec: tr.effectivePauses[idx] ?? 0,
+          units: clauseInfo.units,
+        });
+      }
     }
 
     timelineShots.push({
@@ -521,6 +858,8 @@ export async function runVideoAudioPipeline(
       voDurSec: +tr.durationSec.toFixed(3),
       pitchStats: tr.pitchStats,
       anchors: shotAnchors,
+      clauses: clauseEntries,
+      waveformPeaks: tr.waveformPeaks,
       transition: cs.shot.transition ?? null,
     });
 
