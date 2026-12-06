@@ -1,12 +1,14 @@
 # @holtjs/video
 
-> Deterministic programmable video production pipeline, voice acoustic F0 & cognitive-load gates, content-addressed TTS/subtitle DAG, and interactive HTML review workbench on top of @holtjs/stage.
+> Deterministic programmable video production pipeline, Content-Addressed Media Pool (CAS), voice acoustic F0 & cognitive-load gates, anchor-locked video time-warping, post-encode broadcast QA, and live Web NLE Studio on top of @holtjs/stage.
 
 ## Subpaths
-- `@holtjs/video`: `defineVideoProject`, `runVideoAudioPipeline`, `exportReviewWorkbench`, `promoteImmutableRelease`
-- `@holtjs/video/gates`: `compileVideoScript`, `verifyFactLedger`, `analyzePcmPitchHz`, `verifyVoiceAudioGate`, `validateStoryboardAttention`
-- `@holtjs/video/tts`: `createJsonRestTtsAdapter`, `createDeterministicToneTtsAdapter`, `createPassthroughWordAligner`
+- `@holtjs/video`: `defineVideoProject`, `runVideoAudioPipeline`, `createLocalMediaCas`, `warpVideoClipToShotDuration`, `runPostEncodeVideoQa`, `exportReviewWorkbench`, `promoteImmutableRelease`
+- `@holtjs/video/gates`: `compileVideoScript`, `verifyFactLedger`, `analyzePcmPitchHz`, `verifyVoiceAudioGate`, `validateStoryboardAttention`, `validateCharacterConsistency`
+- `@holtjs/video/tts`: `createJsonRestTtsAdapter`, `createStreamingWsTtsAdapter`, `createDeterministicToneTtsAdapter`, `createPassthroughWordAligner`
 - `@holtjs/video/pipeline`: `runVideoAudioPipeline`, `computeShotAudioHash`, `promoteImmutableRelease`
+- `@holtjs/video/cas`: `createLocalMediaCas`, `computeCanonicalHash`
+- `@holtjs/video/video-gen`: `createAsyncTaskVideoAdapter`, `computeShotVideoHash`, `resolveVideoTimeKnots`, `mapShotTimeToVideoTime`, `warpVideoClipToShotDuration`
+- `@holtjs/video/qa`: `runPostEncodeVideoQa`, `probeMediaStreamStats`, `measureAudioLoudnessDb`, `renderTimelineContactSheet`
 - `@holtjs/video/workbench`: `exportReviewWorkbench`
 - `@holtjs/video/studio`: `createVideoStudioServer`
-- `@holtjs/video/video-gen`: `createAsyncTaskVideoAdapter`, `computeShotVideoHash`, `mapShotTimeToVideoTime`

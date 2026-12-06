@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,17 +7,21 @@ import test from 'node:test';
 import {
   VoiceProfileMismatchError,
   compileVideoScript,
+  computeCanonicalHash,
   createDeterministicToneTtsAdapter,
+  createLocalMediaCas,
   createVideoStudioServer,
   defineVideoProject,
   exportReviewWorkbench,
   mapShotTimeToVideoTime,
   promoteImmutableRelease,
+  runPostEncodeVideoQa,
   runVideoAudioPipeline,
   validateCharacterConsistency,
   validateStoryboardAttention,
   verifyFactLedger,
   verifyVoiceAudioGate,
+  warpVideoClipToShotDuration,
   type VideoJobEvent,
 } from '../src/index.ts';
 
@@ -530,4 +535,178 @@ test('v0.4.0: validateCharacterConsistency blocks unanchored T2V character drift
     ],
   });
   assert.equal(goodReport.ok, true);
+});
+
+test('v0.5.0: createLocalMediaCas deduplicates recipes (key-order independent) and imported blobs via SHA-256', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'holt-video-cas-'));
+  try {
+    const h1 = computeCanonicalHash('ns', { b: 2, a: [1, { y: 'z', x: true }] });
+    const h2 = computeCanonicalHash('ns', { a: [1, { x: true, y: 'z' }], b: 2 });
+    assert.equal(h1, h2);
+
+    const cas = createLocalMediaCas(path.join(tmpDir, 'cas'));
+    let builds = 0;
+
+    const r1 = await cas.resolveOrBuild({
+      kind: 'video',
+      recipe: { shader: 'sdf-sphere-v1', fps: 60, params: { r: 1.0, segs: 48 } },
+      extension: 'mp4',
+      label: 'shot-03-sdf',
+      build: (stagingPath) => {
+        builds++;
+        fs.writeFileSync(stagingPath, Buffer.alloc(256, 0x5a));
+      },
+    });
+    assert.equal(r1.cached, false);
+    assert.equal(builds, 1);
+
+    // Reversed key order -> identical SHA-256 recipe hash -> 0ms cache hit!
+    const r2 = await cas.resolveOrBuild({
+      kind: 'video',
+      recipe: { params: { segs: 48, r: 1.0 }, fps: 60, shader: 'sdf-sphere-v1' },
+      extension: 'mp4',
+      label: 'shot-03-sdf',
+      build: (stagingPath) => {
+        builds++;
+        fs.writeFileSync(stagingPath, Buffer.alloc(256, 0x5a));
+      },
+    });
+    assert.equal(r2.cached, true);
+    assert.equal(r2.hash, r1.hash);
+    assert.equal(builds, 1);
+
+    const extSrc = path.join(tmpDir, 'raw-clip.mp4');
+    fs.writeFileSync(extSrc, Buffer.alloc(512, 0x33));
+    const imp1 = cas.importFile('video', extSrc, { label: 'raw-clip' });
+    const imp2 = cas.importFile('video', extSrc, { label: 'raw-clip' });
+    assert.equal(imp1.cached, false);
+    assert.equal(imp2.cached, true);
+    assert.equal(imp1.hash, imp2.hash);
+    assert.equal(Object.keys(cas.readIndex()).length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.5.0: warpVideoClipToShotDuration and runPostEncodeVideoQa verify exact A/V sync, loudness, and contact sheet', async (t) => {
+  const localFfmpeg = path.join(os.homedir(), '.local', 'bin', 'ffmpeg');
+  const ffmpegBin = fs.existsSync(localFfmpeg) ? localFfmpeg : 'ffmpeg';
+  const probe = spawnSync(ffmpegBin, ['-version'], { encoding: 'utf8' });
+  if (probe.status !== 0) {
+    t.skip('ffmpeg not installed in test environment');
+    return;
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'holt-video-qa-'));
+  try {
+    const rawClip = path.join(tmpDir, 'src-1.2s.mp4');
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=0x162032:s=320x180:r=30:d=1.2',
+        '-c:v',
+        'libx264',
+        '-pix_fmt',
+        'yuv420p',
+        rawClip,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const warpedClip = path.join(tmpDir, 'warped-2.0s.mp4');
+    const warpRes = warpVideoClipToShotDuration({
+      inputVideoPath: rawClip,
+      outputVideoPath: warpedClip,
+      shotDurSec: 2.0,
+      anchorLocalSecMap: { mid: 1.2 },
+      timeAnchors: [{ anchor: 'mid', videoProgress: 0.5 }],
+      width: 320,
+      height: 180,
+      fps: 30,
+    });
+    assert.equal(warpRes.knots.length, 3);
+    assert.ok(fs.existsSync(warpedClip));
+
+    const masterMp4 = path.join(tmpDir, 'master.mp4');
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-i',
+        warpedClip,
+        '-f',
+        'lavfi',
+        '-i',
+        'sine=frequency=220:duration=2.0',
+        '-filter_complex',
+        '[1:a]volume=0.8[aout]',
+        '-map',
+        '0:v',
+        '-map',
+        '[aout]',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-shortest',
+        masterMp4,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    const contactPng = path.join(tmpDir, 'contact-sheet.png');
+    const qaJson = path.join(tmpDir, 'qa-report.json');
+    const qa = await runPostEncodeVideoQa({
+      videoPath: masterMp4,
+      outContactSheetPath: contactPng,
+      outReportPath: qaJson,
+      timeline: {
+        slug: 'qa-test',
+        title: 'QA Test',
+        version: 'v1',
+        fps: 30,
+        totalDurationSec: 2.0,
+        voiceProfile: { id: 'm', label: 'M', providerVoiceId: 'm', gender: 'male' },
+        shots: [
+          {
+            id: 'shot-01',
+            act: 1,
+            visualMode: 'stage',
+            kind: 'diagram',
+            shotStartSec: 0,
+            shotDurSec: 2.0,
+            audioFile: 'a.wav',
+            contentHash: 'abc',
+            cached: false,
+            pitchMedianHz: 120,
+            clauses: [],
+            elements: [],
+          },
+        ],
+        anchors: {},
+        subtitles: [],
+        gates: {
+          factClaimsVerified: 0,
+          acousticPitchVerified: true,
+          cognitiveLoadPassed: true,
+          characterConsistencyPassed: true,
+          unclosedQuotes: 0,
+          maxSubtitleUnits: 0,
+          subtitleOverflowCount: 0,
+        },
+      },
+    });
+
+    assert.equal(qa.ok, true, `QA failed: ${qa.failures.join('; ')}`);
+    assert.equal(qa.unexpectedFlashCount, 0);
+    assert.ok(qa.durationDriftSec <= 0.25);
+    assert.ok(fs.existsSync(contactPng));
+    assert.ok(fs.existsSync(qaJson));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

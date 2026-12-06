@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 (2026-12-06)
+
+- **Content-Addressed Local Media Pool (`@holtjs/video/cas`, `createLocalMediaCas`, `computeCanonicalHash`)**:
+  - Added deterministic key-order-independent SHA-256 recipe hashing (`resolveOrBuild`) and binary deduplication (`importFile`) under `cas/{audio,align,video,image,render}/<sha256>.<ext>` with atomic `cas-index.json` metadata mirroring S3 / Cloudflare R2 object-store semantics across immutable `v1/v2/v3` releases.
+- **Offline Anchor-Locked Video Time-Warping (`warpVideoClipToShotDuration`, `resolveVideoTimeKnots` in `@holtjs/video/video-gen`)**:
+  - Added single-pass FFmpeg piecewise `trim` + `setpts` + `concat` time-warping sharing the exact `resolveVideoTimeKnots` schedule with live Web NLE Studio `<video>` playback.
+- **Automated Post-Encode Broadcast QA Gate (`@holtjs/video/qa`, `runPostEncodeVideoQa`)**:
+  - Added `probeMediaStreamStats` (`ffprobe` stream/container sync), `measureAudioLoudnessDb` (`volumedetect` mean & peak anti-clipping), `detectVideoCutBoundaries` / `auditVideoCuts` unexpected flash-frame detection, and `renderTimelineContactSheet` (`1`-tile-per-shot midpoint visual QA grid + `qa-report.json`).
+
 ## 0.4.0 (2026-12-06)
 
 - **Character Identity Lock & Modality Routing Workflow Gate (`CharacterSpec`, `validateCharacterConsistency`)**:

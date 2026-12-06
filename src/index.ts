@@ -101,6 +101,8 @@ export {
   computeShotVideoHash,
   createAsyncTaskVideoAdapter,
   mapShotTimeToVideoTime,
+  resolveVideoTimeKnots,
+  warpVideoClipToShotDuration,
   type AsyncTaskVideoAdapterConfig,
   type AsyncVideoPollState,
   type AsyncVideoPollStatus,
@@ -108,5 +110,29 @@ export {
   type VideoGenerateRequest,
   type VideoGenerateResult,
   type VideoGeneratorAdapter,
+  type VideoTimeKnot,
   type VideoTimeMappingResult,
+  type WarpVideoClipOptions,
+  type WarpVideoClipResult,
 } from './video-gen.ts';
+
+export {
+  computeCanonicalHash,
+  createLocalMediaCas,
+  type LocalMediaCas,
+  type MediaCasEntry,
+  type MediaCasIndexRecord,
+  type MediaCasKind,
+  type ResolveOrBuildCasOptions,
+} from './cas.ts';
+
+export {
+  measureAudioLoudnessDb,
+  probeMediaStreamStats,
+  renderTimelineContactSheet,
+  runPostEncodeVideoQa,
+  type AudioLoudnessStats,
+  type MediaStreamProbeStats,
+  type PostEncodeVideoQaOptions,
+  type PostEncodeVideoQaReport,
+} from './qa.ts';
