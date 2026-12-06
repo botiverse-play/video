@@ -3,6 +3,8 @@ export {
   defineVideoProject,
   normalizeShotClause,
   resolveExpectedPitchHz,
+  type CharacterAssetKind,
+  type CharacterSpec,
   type CognitiveBudgetOptions,
   type FactCheckLedger,
   type FactClaimEntry,
@@ -27,10 +29,12 @@ export {
   compileVideoScript,
   normalizeExpressiveAnnotations,
   splitIntoRhythmicSubtitleCues,
+  validateCharacterConsistency,
   validateStoryboardAttention,
   verifyFactLedger,
   verifyVoiceAudioGate,
   type AnalyzePitchOptions,
+  type CharacterConsistencyResult,
   type CompileVideoScriptOptions,
   type CompileVideoScriptResult,
   type CompiledClauseInfo,
@@ -106,3 +110,13 @@ export {
   type VideoGeneratorAdapter,
   type VideoTimeMappingResult,
 } from './video-gen.ts';
+
+export {
+  WGSL_SDF3D_STDLIB,
+  createWebGpuSdfRenderer,
+  renderSdfSceneToMp4,
+  type CreateWebGpuSdfRendererOptions,
+  type RenderSdfSceneToMp4Options,
+  type WebGpuSdfRendererHandle,
+  type WebGpuSdfUniformState,
+} from './sdf3d.ts';

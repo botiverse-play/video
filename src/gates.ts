@@ -11,10 +11,12 @@ import {
 import {
   normalizeShotClause,
   resolveExpectedPitchHz,
+  type CharacterSpec,
   type CognitiveBudgetOptions,
   type FactCheckLedger,
   type ShotSpec,
   type SubtitleRhythmOptions,
+  type VideoProjectManifest,
   type VoiceProfileSpec,
 } from './manifest.ts';
 
@@ -34,7 +36,10 @@ export type VideoGateIssueCode =
   | 'UNKNOWN_DIM_ANCHOR'
   | 'STAMP_TEXT_TOO_LONG'
   | 'CONCURRENT_FOCAL_PANELS'
-  | 'SCREEN_TEXT_OVERLOAD';
+  | 'SCREEN_TEXT_OVERLOAD'
+  | 'UNKNOWN_CHARACTER_REF'
+  | 'UNANCHORED_CHARACTER_T2V'
+  | 'EXACT_GEOMETRY_REQUIRES_STAGE';
 
 export interface VideoGateIssue {
   readonly code: VideoGateIssueCode;
@@ -855,6 +860,81 @@ export function validateStoryboardAttention(
   return {
     ok: issues.length === 0,
     checkedShots: shots.length,
+    issues,
+  };
+}
+
+export interface CharacterConsistencyResult {
+  readonly ok: boolean;
+  readonly checkedShots: number;
+  readonly issues: readonly VideoGateIssue[];
+}
+
+/**
+ * Gate 4 (Character Identity Lock & Visual Modality Routing):
+ * 1. Every `characterId` referenced by a shot must exist in `manifest.characters` (`UNKNOWN_CHARACTER_REF`).
+ * 2. Any `'clean-broll'` AI shot featuring a recurring character (`characterIds`) must reference a `CharacterSpec`
+ *    with locked `referenceImages` (`R2V`) rather than unanchored text-only `T2V` (`UNANCHORED_CHARACTER_T2V`).
+ * 3. Any shot marked `requiresExactGeometry: true` (topological homotopy, non-clipping curves, exact math proofs)
+ *    must use `visualMode: 'stage'` (`@holtjs/video/sdf3d` / `@holtjs/stage`) rather than AI diffusion (`EXACT_GEOMETRY_REQUIRES_STAGE`).
+ */
+export function validateCharacterConsistency(
+  manifest: Pick<VideoProjectManifest, 'characters' | 'shots'>,
+  options: { readonly throwOnError?: boolean } = {},
+): CharacterConsistencyResult {
+  const charMap = new Map<string, CharacterSpec>();
+  for (const ch of manifest.characters ?? []) {
+    charMap.set(ch.id, ch);
+  }
+
+  const issues: VideoGateIssue[] = [];
+  for (const shot of manifest.shots) {
+    if (shot.requiresExactGeometry && shot.visualMode !== 'stage') {
+      issues.push({
+        code: 'EXACT_GEOMETRY_REQUIRES_STAGE',
+        shotId: shot.id,
+        message:
+          `[${shot.id}] Shot requires exact non-clipping geometry (requiresExactGeometry=true) ` +
+          `but visualMode="${shot.visualMode}"; route strict math/topology proofs to visualMode="stage" (@holtjs/video/sdf3d).`,
+      });
+    }
+
+    for (const cid of shot.characterIds ?? []) {
+      const spec = charMap.get(cid);
+      if (!spec) {
+        issues.push({
+          code: 'UNKNOWN_CHARACTER_REF',
+          shotId: shot.id,
+          message: `[${shot.id}] Shot references undeclared characterId "${cid}"; declare it in manifest.characters first.`,
+        });
+        continue;
+      }
+
+      if (shot.visualMode === 'clean-broll') {
+        const hasRefSheet = Boolean(spec.referenceImages && spec.referenceImages.length > 0);
+        if (!hasRefSheet) {
+          issues.push({
+            code: 'UNANCHORED_CHARACTER_T2V',
+            shotId: shot.id,
+            message:
+              `[${shot.id}] AI B-roll shot uses character "${cid}" (${spec.name}) without locked referenceImages; ` +
+              `lock a canonical character turnaround image for R2V or render via visualMode="stage" (@holtjs/video/sdf3d) so characters never change across shots.`,
+          });
+        }
+      }
+    }
+  }
+
+  if (options.throwOnError && issues.length > 0) {
+    throw new Error(
+      `validateCharacterConsistency found ${issues.length} workflow violation(s):\n` +
+        issues.map((x) => `  - ${x.message}`).join('\n'),
+    );
+  }
+
+  return {
+    ok: issues.length === 0,
+    checkedShots: manifest.shots.length,
     issues,
   };
 }

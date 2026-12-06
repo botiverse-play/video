@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 (2026-12-06)
+
+- **Native WebGPU WGSL 3D SDF Ray-Marching Engine (`@holtjs/video/sdf3d`)**:
+  - Added `WGSL_SDF3D_STDLIB`, `createWebGpuSdfRenderer()`, and `renderSdfSceneToMp4()` on top of `@holtjs/stage/headless` (`wgpu-native` / Dawn / `navigator.gpu`) for zero-browser, zero-polygon analytic 3D Signed Distance Field rendering with frosted-glass refraction, geodesic grids, smooth-min (`smin`) character rigs, analytic `sdSphericalArcLoop`, elastic `sdDeformedTorusXZ` groove indentation, and soft shadows.
+- **Character Identity Lock & Modality Routing Workflow Gate (`CharacterSpec`, `validateCharacterConsistency`)**:
+  - Added `characters: CharacterSpec[]`, `shot.characterIds`, and `shot.requiresExactGeometry` to `VideoProjectManifest`, enforced automatically in `runVideoAudioPipeline` (`UNKNOWN_CHARACTER_REF`, `UNANCHORED_CHARACTER_T2V`, `EXACT_GEOMETRY_REQUIRES_STAGE`).
+
 ## 0.3.0 (2026-12-06)
 
 - **Async AI Video Task Adapter & Anchor-Locked Time Warping (`@holtjs/video/video-gen`)**:
