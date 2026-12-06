@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 (2026-12-06)
+
+- **Exact `<Display | spoken>` Numeral & Compound Subtitle Timestamp Alignment (`compactEvidenceWordsForAlignment`, `appendRhythmicSubCues`)**:
+  - Fixed a subtitle timing bug where character-by-character TTS/ASR streams (`["四", "百", "六", "十", "五", "页"]`, `["O", "p", "e", "n", "A", "I"]`, and punctuation tokens) caused sub-segmented cues starting with `<465 页 | 四百六十五页>` to skip the spoken Chinese digits and start on `"页"`. Sub-cues now align directly against `TimedScriptToken.display` spans from `resolveScriptAnchors`.
+- **Anti-Stutter Slow-Motion Guard (`WarpVideoClipOptions.maxStretchRatio`)**:
+  - `warpVideoClipToShotDuration` now rejects excessive slow-motion stretching (`> 2.5x` default) that would degrade procedural 3D animations into low-FPS slideshows.
+
 ## 0.5.0 (2026-12-06)
 
 - **Content-Addressed Local Media Pool (`@holtjs/video/cas`, `createLocalMediaCas`, `computeCanonicalHash`)**:

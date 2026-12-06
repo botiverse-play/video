@@ -68,6 +68,7 @@ export {
 } from './tts.ts';
 
 export {
+  compactEvidenceWordsForAlignment,
   computeShotAudioHash,
   promoteImmutableRelease,
   runVideoAudioPipeline,

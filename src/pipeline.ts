@@ -12,6 +12,7 @@ import {
   type EvidenceWord,
   type ShotTimingWarning,
   type SubtitleCue,
+  type TimedScriptToken,
 } from '@holtjs/stage/subtitles';
 import type { VideoCutTransition } from '@holtjs/stage/headless';
 import {
@@ -209,6 +210,48 @@ interface CachedShotMeta {
   readonly chunkSpans?: readonly ChunkTimingSpan[];
 }
 
+const STRIP_PUNCT_RE = /[\s，。！？：；、“”‘’（）《》【】「」『』—…·.,!?;:'"()-]/g;
+
+/**
+ * Compact character-level streaming TTS / ASR word tokens before DP anchor alignment:
+ * - Drops pure punctuation tokens (`，`, `。`, etc.) whose empty normalized form would otherwise break multi-word DP groups.
+ * - Merges consecutive CJK numeral characters (`四,百,六,十,五` -> `四百六十五`) and consecutive ASCII word characters
+ *   (`O,p,e,n,A,I` -> `OpenAI`) while preserving the exact `startSec` of the first spoken phoneme and `endSec` of the last.
+ */
+export function compactEvidenceWordsForAlignment(
+  words: readonly EvidenceWord[],
+): EvidenceWord[] {
+  const out: EvidenceWord[] = [];
+  const isCjkNum = (s: string) => /^[零〇一二两三四五六七八九十百千万亿点]+$/.test(s);
+  const isAsciiToken = (s: string) => /^[A-Za-z0-9]+$/.test(s);
+
+  for (const w of words) {
+    const t = w.text.trim();
+    if (!t || !t.replace(STRIP_PUNCT_RE, '')) continue;
+    const prev = out.length > 0 ? out[out.length - 1] : undefined;
+    if (
+      prev &&
+      w.startSec - prev.endSec <= 0.35 &&
+      ((isCjkNum(prev.text) && isCjkNum(t)) || (isAsciiToken(prev.text) && isAsciiToken(t)))
+    ) {
+      out[out.length - 1] = {
+        text: prev.text + t,
+        startSec: prev.startSec,
+        endSec: Math.max(prev.endSec, w.endSec),
+        confidence: prev.confidence,
+      };
+    } else {
+      out.push({
+        text: t,
+        startSec: w.startSec,
+        endSec: Math.max(w.startSec, w.endSec),
+        confidence: w.confidence,
+      });
+    }
+  }
+  return out;
+}
+
 function appendRhythmicSubCues(params: {
   readonly displayClean: string;
   readonly clauseStartSec: number;
@@ -217,6 +260,7 @@ function appendRhythmicSubCues(params: {
   readonly clauseIndex: number;
   readonly voStartSec: number;
   readonly shotWords: readonly EvidenceWord[];
+  readonly clauseTokens?: readonly TimedScriptToken[];
   readonly subtitleStyle?: SubtitleRhythmOptions;
   readonly outCues: VideoSubtitleCue[];
 }): { readonly subCueCount: number; readonly maxSubCueUnits: number } {
@@ -226,32 +270,55 @@ function appendRhythmicSubCues(params: {
   );
   if (parts.length === 0) return { subCueCount: 0, maxSubCueUnits: 0 };
 
+  // Expand `clauseTokens` (which ALREADY map `<Display | spoken>` tokens such as `<465 页 | 四百六十五页>`
+  // to their exact spoken `[startSec, endSec]` window!) into per-display-character global timestamps.
+  const displayCharTimings: Array<{ ch: string; startSec: number; endSec: number }> = [];
+  if (params.clauseTokens && params.clauseTokens.length > 0) {
+    for (const tok of params.clauseTokens) {
+      if (tok.spokenWeight <= 0) continue;
+      const cleanDisp = Array.from(tok.display.replace(STRIP_PUNCT_RE, ''));
+      if (cleanDisp.length === 0) continue;
+      const t0 = tok.startSec;
+      const span = Math.max(0, tok.endSec - tok.startSec);
+      for (let i = 0; i < cleanDisp.length; i++) {
+        displayCharTimings.push({
+          ch: cleanDisp[i].toLowerCase(),
+          startSec: t0 + (span * i) / cleanDisp.length,
+          endSec: t0 + (span * (i + 1)) / cleanDisp.length,
+        });
+      }
+    }
+  }
+
   if (parts.length === 1) {
     const u = +measureSubtitleUnits(parts[0]).toFixed(2);
+    const prevEnd =
+      params.outCues.length > 0 ? params.outCues[params.outCues.length - 1].endSec : 0;
+    const tokStart =
+      displayCharTimings.length > 0 ? displayCharTimings[0].startSec : params.clauseStartSec;
+    const tokEnd =
+      displayCharTimings.length > 0
+        ? displayCharTimings[displayCharTimings.length - 1].endSec
+        : params.clauseEndSec;
+    const sRounded = +Math.max(params.clauseStartSec, prevEnd + 0.02, tokStart).toFixed(3);
+    const eRounded = +Math.max(sRounded + 0.22, Math.min(params.clauseEndSec + 0.05, tokEnd)).toFixed(3);
     params.outCues.push({
       index: params.outCues.length,
       segmentIndex: params.shotIndex,
       clauseIndex: params.clauseIndex,
       text: parts[0],
-      startSec: params.clauseStartSec,
-      endSec: params.clauseEndSec,
+      startSec: sRounded,
+      endSec: eRounded,
       units: u,
     });
     return { subCueCount: 1, maxSubCueUnits: u };
   }
 
-  // Filter shot-local word timestamps belonging to this clause window
-  const localMin = params.clauseStartSec - params.voStartSec - 0.08;
-  const localMax = params.clauseEndSec - params.voStartSec + 0.08;
-  const clauseWords = params.shotWords.filter(
-    (w) => w.startSec >= localMin && w.endSec <= localMax + 0.15,
-  );
-
   const weights = parts.map((p) => Math.max(1, measureSubtitleUnits(p)));
   const totalWeight = weights.reduce((a, b) => a + b, 0);
   const totalSpan = Math.max(0.25 * parts.length, params.clauseEndSec - params.clauseStartSec);
 
-  let wordCursor = 0;
+  let charCursor = 0;
   let maxSubCueUnits = 0;
   let propCursor = params.clauseStartSec;
 
@@ -267,17 +334,14 @@ function appendRhythmicSubCues(params: {
         ? params.clauseEndSec
         : propCursor + Math.max(0.22, propDur - 0.02);
 
-    // Snap to exact 10ms character/word timestamps when available
-    const normChars = Array.from(
-      text.replace(/[\s，。！？：；、“”‘’（）《》「」—….,!?;:'"()-]/g, ''),
-    );
-    if (clauseWords.length > 0 && normChars.length > 0 && wordCursor < clauseWords.length) {
+    const cueChars = Array.from(text.replace(STRIP_PUNCT_RE, '')).map((c) => c.toLowerCase());
+    if (displayCharTimings.length > 0 && cueChars.length > 0 && charCursor < displayCharTimings.length) {
       let firstMatch = -1;
       let lastMatch = -1;
-      let scan = wordCursor;
-      for (const ch of normChars) {
-        for (let look = scan; look < Math.min(clauseWords.length, scan + 6); look++) {
-          if (clauseWords[look].text.includes(ch) || ch.includes(clauseWords[look].text)) {
+      let scan = charCursor;
+      for (const ch of cueChars) {
+        for (let look = scan; look < Math.min(displayCharTimings.length, scan + 8); look++) {
+          if (displayCharTimings[look].ch === ch) {
             if (firstMatch < 0) firstMatch = look;
             lastMatch = look;
             scan = look + 1;
@@ -290,14 +354,14 @@ function appendRhythmicSubCues(params: {
           params.outCues.length > 0
             ? params.outCues[params.outCues.length - 1].endSec
             : 0;
-        const wStart = params.voStartSec + clauseWords[firstMatch].startSec;
-        const wEnd = params.voStartSec + clauseWords[lastMatch].endSec;
+        const wStart = displayCharTimings[firstMatch].startSec;
+        const wEnd = displayCharTimings[lastMatch].endSec;
         subStart = Math.max(params.clauseStartSec, prevCueEnd + 0.02, wStart);
         subEnd =
           pIdx === parts.length - 1
-            ? Math.max(subStart + 0.22, params.clauseEndSec)
-            : Math.min(params.clauseEndSec - 0.04, Math.max(subStart + 0.22, wEnd));
-        wordCursor = lastMatch + 1;
+            ? Math.max(subStart + 0.22, Math.min(params.clauseEndSec + 0.04, Math.max(wEnd, params.clauseEndSec)))
+            : Math.min(params.clauseEndSec - 0.02, Math.max(subStart + 0.22, wEnd));
+        charCursor = lastMatch + 1;
       }
     }
 
@@ -839,17 +903,19 @@ export async function runVideoAudioPipeline(
           .map((cl) => `@{__c${cl.index}}${cl.annotated}@{/__c${cl.index}}`)
           .join('，');
         const chunkParsed = parseAnnotatedScript(wrappedChunk);
-        const chunkWords = tr.words
-          .filter(
-            (w) =>
-              w.startSec >= span.audioStartSec - 0.05 &&
-              w.startSec <= span.audioEndSec + 0.08,
-          )
-          .map((w) => ({
-            text: w.text,
-            startSec: Math.max(0, +(w.startSec - span.audioStartSec).toFixed(3)),
-            endSec: Math.max(0, +(w.endSec - span.audioStartSec).toFixed(3)),
-          }));
+        const chunkWords = compactEvidenceWordsForAlignment(
+          tr.words
+            .filter(
+              (w) =>
+                w.startSec >= span.audioStartSec - 0.05 &&
+                w.startSec <= span.audioEndSec + 0.08,
+            )
+            .map((w) => ({
+              text: w.text,
+              startSec: Math.max(0, +(w.startSec - span.audioStartSec).toFixed(3)),
+              endSec: Math.max(0, +(w.endSec - span.audioStartSec).toFixed(3)),
+            })),
+        );
         const chunkDur = Math.max(0.15, span.audioEndSec - span.audioStartSec);
         const chunkGlobalStart = voStartSec + span.audioStartSec;
         const resolved = resolveScriptAnchors(chunkParsed, {
@@ -873,6 +939,10 @@ export async function runVideoAudioPipeline(
         }
 
         for (const cl of subClauses) {
+          const cAnchor = resolved.anchors[`__c${cl.index}`];
+          const cTokens = cAnchor
+            ? resolved.tokens.slice(cAnchor.startTokenIndex, cAnchor.endTokenIndex)
+            : undefined;
           const win = resolved.window(`__c${cl.index}`);
           const prevEnd =
             allSubtitleCues.length > 0
@@ -893,6 +963,7 @@ export async function runVideoAudioPipeline(
             clauseIndex: cl.index,
             voStartSec,
             shotWords: tr.words,
+            clauseTokens: cTokens,
             subtitleStyle: manifest.subtitleStyle,
             outCues: allSubtitleCues,
           });
@@ -924,10 +995,11 @@ export async function runVideoAudioPipeline(
         }
       }
 
+      const compactedShotWords = compactEvidenceWordsForAlignment(tr.words);
       const resolved = resolveScriptAnchors(wrappedParsed, {
         startSec: voStartSec,
         durationSec: tr.durationSec,
-        evidenceWords: tr.words.length > 0 ? tr.words : undefined,
+        evidenceWords: compactedShotWords.length > 0 ? compactedShotWords : undefined,
         evidenceIsGlobal: false,
         pcm: wavFallback?.pcm,
         sampleRate: wavFallback?.sampleRate,
@@ -948,6 +1020,10 @@ export async function runVideoAudioPipeline(
 
       for (let idx = 0; idx < cs.clauses.length; idx++) {
         const clauseInfo = cs.clauses[idx];
+        const cAnchor = resolved.anchors[`__c${idx}`];
+        const cTokens = cAnchor
+          ? resolved.tokens.slice(cAnchor.startTokenIndex, cAnchor.endTokenIndex)
+          : undefined;
         const win = resolved.window(`__c${idx}`);
         const prevEnd =
           allSubtitleCues.length > 0
@@ -966,6 +1042,7 @@ export async function runVideoAudioPipeline(
           clauseIndex: idx,
           voStartSec,
           shotWords: tr.words,
+          clauseTokens: cTokens,
           subtitleStyle: manifest.subtitleStyle,
           outCues: allSubtitleCues,
         });
