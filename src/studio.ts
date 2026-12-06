@@ -1434,8 +1434,11 @@ function renderStudioHtml(initialState: unknown): string {
       : '--';
     document.getElementById('f0Badge').textContent = 'F0 ' + avgF0 + ' Hz ✓';
     const uq = state.timeline.gates?.unclosedQuotes || 0;
+    const maxU = state.timeline.gates?.maxSubtitleUnits || 0;
     document.getElementById('quoteBadge').textContent =
-      uq === 0 ? '引号闭合 ✓' : '未闭合引号 ' + uq;
+      uq === 0
+        ? '单排<=' + maxU.toFixed(1) + '字 · 引号✓'
+        : '未闭合引号 ' + uq;
 
     const lockBtn = document.getElementById('lockBtn');
     if (state.lockedAt) {
@@ -1508,12 +1511,19 @@ function renderStudioHtml(initialState: unknown): string {
         : '新分句';
       const units = measureUnits(cl.text);
 
+      const subCnt = tClause?.subCueCount || Math.max(1, Math.ceil(units / 14));
+      const maxSubU = tClause?.maxSubCueUnits ?? Math.min(18, units);
+      const pillLabel =
+        subCnt > 1
+          ? subCnt + '屏 · 最长' + maxSubU.toFixed(1) + '字'
+          : maxSubU.toFixed(1) + '字';
+
       const top = document.createElement('div');
       top.className = 'clause-top';
       top.innerHTML =
         '<span class="clause-time" title="点击跳转到该句起点">#' + (cIdx + 1) + ' · ' + timeStr + '</span>' +
         '<div class="clause-actions">' +
-          '<span class="unit-pill' + (units > 17 ? ' warn' : '') + '">' + units + 'u</span>' +
+          '<span class="unit-pill' + (maxSubU > 19.5 ? ' warn' : '') + '">' + pillLabel + '</span>' +
           (shotDraft.length > 1 ? '<button class="icon-link del-btn" title="删除此分句">✕</button>' : '') +
         '</div>';
 
@@ -1549,9 +1559,10 @@ function renderStudioHtml(initialState: unknown): string {
         cl.text = ta.value;
         isDirty = true;
         const u = measureUnits(cl.text);
+        const estScreens = Math.max(1, Math.ceil(u / 14));
         const pill = top.querySelector('.unit-pill');
-        pill.textContent = u + 'u';
-        pill.className = 'unit-pill' + (u > 17 ? ' warn' : '');
+        pill.textContent = estScreens > 1 ? '自动拆 ' + estScreens + ' 屏短字幕' : u + '字';
+        pill.className = 'unit-pill';
         updateResynthButton();
       };
 
@@ -1665,30 +1676,44 @@ function renderStudioHtml(initialState: unknown): string {
       }
       v1.appendChild(vClip);
 
-      // T1 clauses + pause chips
-      (shot.clauses || []).forEach((cl, cIdx) => {
+      // T1 auto-segmented <=19u single-row subtitle cues + inter-clause pause chips
+      const shotCues = (state.timeline.subtitleCues || []).filter(
+        (cue) => cue.segmentIndex === sIdx,
+      );
+      shotCues.forEach((cue) => {
+        const cIdx = typeof cue.clauseIndex === 'number' ? cue.clauseIndex : 0;
         const tc = document.createElement('div');
         tc.className =
           't1-clip' +
           (sIdx === selectedShotIdx && cIdx === focusedClauseIdx ? ' focused' : '');
         tc.dataset.shotIdx = String(sIdx);
         tc.dataset.clauseIdx = String(cIdx);
-        const w = Math.max(14, (cl.endSec - cl.startSec) * pxPerSec - 2);
-        tc.style.left = (cl.startSec * pxPerSec).toFixed(1) + 'px';
+        const w = Math.max(14, (cue.endSec - cue.startSec) * pxPerSec - 2);
+        tc.style.left = (cue.startSec * pxPerSec).toFixed(1) + 'px';
         tc.style.width = w.toFixed(1) + 'px';
-        tc.textContent = cl.displayText;
-        tc.title = cl.displayText + ' (' + cl.startSec.toFixed(2) + 's - ' + cl.endSec.toFixed(2) + 's)';
+        tc.textContent = cue.text;
+        tc.title =
+          cue.text +
+          ' · ' +
+          cue.units.toFixed(1) +
+          '字 (' +
+          cue.startSec.toFixed(2) +
+          's - ' +
+          cue.endSec.toFixed(2) +
+          's)';
         tc.onclick = () => {
           selectedShotIdx = sIdx;
           focusedClauseIdx = cIdx;
-          setPlayhead(cl.startSec, { autoSelectShot: false });
+          setPlayhead(cue.startSec, { autoSelectShot: false });
           renderInspector();
           highlightSelectedTimelineClips();
           const inputs = document.querySelectorAll('.clause-input');
           if (inputs[cIdx]) inputs[cIdx].focus();
         };
         t1.appendChild(tc);
+      });
 
+      (shot.clauses || []).forEach((cl) => {
         if (cl.pauseAfterSec >= 0.05) {
           const pc = document.createElement('div');
           pc.className = 't1-pause';
@@ -1985,20 +2010,36 @@ function renderStudioHtml(initialState: unknown): string {
     ctx.textAlign = 'left';
     ctx.fillText((isPlaying ? 'PLAY · ' : 'PREVIEW · ') + shot.id.toUpperCase() + ' · 60FPS', 64, 48);
 
-    // Single-Row Cinema Subtitle (zero box, crisp dark stroke)
+    // Single-Row Cinema Subtitle with 86% broadcast safe-zone brackets & auto-fit clamp
+    const safeMarginX = 90; // 86% safe width = 1100px out of 1280px
+    ctx.save();
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.22)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(safeMarginX, H - 76); ctx.lineTo(safeMarginX, H - 38);
+    ctx.moveTo(W - safeMarginX, H - 76); ctx.lineTo(W - safeMarginX, H - 38);
+    ctx.stroke();
+
     const cue = state.timeline.subtitleCues.find((c) => t >= c.startSec && t <= c.endSec);
     if (cue) {
-      ctx.save();
-      ctx.font = '700 32px ' + getComputedStyle(document.body).fontFamily;
+      const fam = getComputedStyle(document.body).fontFamily;
+      let fontPx = 32;
+      ctx.font = '700 ' + fontPx + 'px ' + fam;
+      const maxSafeWidth = W - safeMarginX * 2;
+      const measured = ctx.measureText(cue.text).width;
+      if (measured > maxSafeWidth && measured > 0) {
+        fontPx = Math.max(20, Math.floor((fontPx * maxSafeWidth) / measured));
+        ctx.font = '700 ' + fontPx + 'px ' + fam;
+      }
       ctx.textAlign = 'center';
       ctx.lineJoin = 'round';
       ctx.lineWidth = 7;
       ctx.strokeStyle = 'rgba(4, 7, 13, 0.92)';
-      ctx.strokeText(cue.text, W / 2, H - 52);
+      ctx.strokeText(cue.text, W / 2, H - 50);
       ctx.fillStyle = '#ffffff';
-      ctx.fillText(cue.text, W / 2, H - 52);
-      ctx.restore();
+      ctx.fillText(cue.text, W / 2, H - 50);
     }
+    ctx.restore();
   }
 
   function tick(now) {

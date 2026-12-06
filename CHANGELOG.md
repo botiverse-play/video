@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 (2026-12-06)
+
+- **Decoupled Continuous TTS Breath Sentences from Single-Row Cinema Subtitles (`splitIntoRhythmicSubtitleCues`)**:
+  - Automatically sub-segments long spoken clauses (`> 19` CJK units) into rhythmic `<= 19u` single-row cues aligned to `10ms` character timestamps while preserving paired quotes (`“...”`, `《...》`), numeric-unit compounds (`41.7 万行`), and Chinese word boundaries.
+  - Added `maxSubtitleUnits` & `subtitleOverflowCount` telemetry on `timeline.gates`, plus `86%` broadcast safe-zone guides and pixel width auto-fit clamping in the NLE Studio Program Monitor.
+
 ## 0.2.0 (2026-12-06)
 
 - **Live Nonlinear Web NLE Studio (`@holtjs/video/studio`, `createVideoStudioServer`)**:

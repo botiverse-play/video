@@ -129,6 +129,15 @@ export interface FactCheckLedger {
   readonly forbiddenPhrases?: readonly string[];
 }
 
+export interface SubtitleRhythmOptions {
+  /** Maximum CJK visual width units per single-row subtitle screen (`default = 19`, ~47% of 1280px at 32px). */
+  readonly maxCueUnits?: number;
+  /** Preferred target CJK units when splitting long spoken clauses (`default = 13.5`). */
+  readonly targetCueUnits?: number;
+  /** Minimum CJK units before merging tiny adjacent list fragments (`default = 5.5`). */
+  readonly minCueUnits?: number;
+}
+
 export interface VideoProjectManifest {
   readonly slug: string;
   readonly title: string;
@@ -140,6 +149,7 @@ export interface VideoProjectManifest {
   readonly shots: readonly ShotSpec[];
   readonly factLedger?: FactCheckLedger;
   readonly cognitiveBudget?: CognitiveBudgetOptions;
+  readonly subtitleStyle?: SubtitleRhythmOptions;
 }
 
 /** Identity helper providing strict type inference for declarative video project manifests. */

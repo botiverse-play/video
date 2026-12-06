@@ -14,6 +14,7 @@ import {
   type CognitiveBudgetOptions,
   type FactCheckLedger,
   type ShotSpec,
+  type SubtitleRhythmOptions,
   type VoiceProfileSpec,
 } from './manifest.ts';
 
@@ -81,6 +82,139 @@ export function normalizeExpressiveAnnotations(text: string): string {
     }
   }
   return out;
+}
+
+const ATOMIC_SUBTITLE_SPAN_RE =
+  /“[^”]{1,22}”|‘[^’]{1,22}’|「[^」]{1,22}」|《[^》]{1,22}》|\d+(?:\.\d+)?\s*(?:万行|亿|万|页|行|年前|年|秒|个|次|维)|[A-Za-z]+(?:\s*\d+)?/g;
+
+function tokenizeSubtitleAtoms(str: string): string[] {
+  const atoms: string[] = [];
+  let last = 0;
+  for (const m of str.matchAll(ATOMIC_SUBTITLE_SPAN_RE)) {
+    const idx = m.index ?? 0;
+    for (const ch of str.slice(last, idx)) atoms.push(ch);
+    atoms.push(m[0]);
+    last = idx + m[0].length;
+  }
+  for (const ch of str.slice(last)) atoms.push(ch);
+  return atoms;
+}
+
+const PROSODIC_BREAK_BEFORE = new Set([
+  '但',
+  '而',
+  '在',
+  '与',
+  '和',
+  '把',
+  '将',
+  '向',
+  '往',
+  '给',
+  '让',
+  '能',
+  '早',
+  '却',
+  '便',
+  '就',
+]);
+const PROSODIC_BREAK_AFTER = new Set(['的', '了', '着', '过']);
+
+/**
+ * Decouple long natural TTS breath clauses from single-row on-screen cinema captions:
+ * splits long clauses into rhythmic `<= maxCueUnits` (`default = 19u`) single-row cues while
+ * preserving paired quotes (`“...”`, `《...》`), numeric-unit compounds (`41.7 万行`), and Chinese word boundaries.
+ */
+export function splitIntoRhythmicSubtitleCues(
+  displayClean: string,
+  options: SubtitleRhythmOptions = {},
+): string[] {
+  const maxUnits = options.maxCueUnits ?? 19;
+  const targetUnits = options.targetCueUnits ?? 13.5;
+  const minUnits = options.minCueUnits ?? 5.5;
+
+  const cleaned = displayClean
+    .replace(/^[，。：；、！？\s]+|[，。！？；、\s]+$/g, '')
+    .trim();
+  if (!cleaned) return [];
+
+  if (measureSubtitleUnits(cleaned) <= maxUnits) {
+    const parts = cleaned
+      .split(/(?:——|，|；|：(?=.{6,}))/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (
+      parts.length > 1 &&
+      parts.every((p) => measureSubtitleUnits(p) >= 6 && measureSubtitleUnits(p) <= maxUnits)
+    ) {
+      return parts;
+    }
+    return [cleaned];
+  }
+
+  const atoms = tokenizeSubtitleAtoms(cleaned);
+  const clauses: Array<{ text: string; sep: string }> = [];
+  let buf = '';
+  for (const a of atoms) {
+    if (/^[，、；：？！】]$/.test(a) || a === '—') {
+      if (buf.trim()) clauses.push({ text: buf.trim(), sep: a });
+      buf = '';
+    } else {
+      buf += a;
+    }
+  }
+  if (buf.trim()) clauses.push({ text: buf.trim(), sep: '' });
+
+  const merged: Array<{ text: string; sep: string }> = [];
+  for (const c of clauses) {
+    if (merged.length > 0) {
+      const prev = merged[merged.length - 1];
+      const joiner = prev.sep === '、' ? '、' : prev.sep === '：' ? '：' : ' ';
+      const cand = `${prev.text}${joiner}${c.text}`;
+      if (
+        (measureSubtitleUnits(prev.text) < minUnits || prev.sep === '、') &&
+        measureSubtitleUnits(cand) <= maxUnits - 0.8
+      ) {
+        merged[merged.length - 1] = { text: cand, sep: c.sep };
+        continue;
+      }
+    }
+    merged.push(c);
+  }
+
+  const finalCues: string[] = [];
+  for (const m of merged) {
+    let rem = m.text.trim();
+    while (measureSubtitleUnits(rem) > maxUnits) {
+      const subAtoms = tokenizeSubtitleAtoms(rem);
+      let bestIdx = -1;
+      let bestScore = -1e9;
+      let acc = '';
+      for (let i = 0; i < subAtoms.length - 1; i++) {
+        acc += subAtoms[i];
+        const uLeft = measureSubtitleUnits(acc);
+        const rightStr = subAtoms.slice(i + 1).join('').trim();
+        const uRight = measureSubtitleUnits(rightStr);
+        if (uLeft < minUnits || uLeft > maxUnits) continue;
+        let score = -Math.abs(uLeft - targetUnits) * 2;
+        if (uRight < minUnits) score -= 12;
+        const curTok = subAtoms[i];
+        const nextTok = subAtoms[i + 1];
+        if (curTok === ' ') score += 10;
+        if (PROSODIC_BREAK_AFTER.has(curTok)) score += 9;
+        if (PROSODIC_BREAK_BEFORE.has(nextTok)) score += 8;
+        if (score > bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) break;
+      finalCues.push(subAtoms.slice(0, bestIdx + 1).join('').trim());
+      rem = subAtoms.slice(bestIdx + 1).join('').trim();
+    }
+    if (rem) finalCues.push(rem);
+  }
+  return finalCues;
 }
 
 export interface CompiledShotScript {

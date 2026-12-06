@@ -11,6 +11,7 @@ export {
   type ShotSpec,
   type StoryboardElementKind,
   type StoryboardElementSpec,
+  type SubtitleRhythmOptions,
   type VideoProjectManifest,
   type VisualGrammarMode,
   type VoiceGenderPreset,
@@ -23,6 +24,7 @@ export {
   analyzePcmPitchHz,
   compileVideoScript,
   normalizeExpressiveAnnotations,
+  splitIntoRhythmicSubtitleCues,
   validateStoryboardAttention,
   verifyFactLedger,
   verifyVoiceAudioGate,
@@ -71,6 +73,7 @@ export {
   type ShotTimelineEntry,
   type VideoJobEvent,
   type VideoPipelineStageName,
+  type VideoSubtitleCue,
   type VideoTimelineManifest,
 } from './pipeline.ts';
 
