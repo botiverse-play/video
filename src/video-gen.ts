@@ -1,5 +1,7 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { ShotVideoTimeAnchor } from './manifest.ts';
 
@@ -46,27 +48,29 @@ export function computeShotVideoHash(input: ComputeShotVideoHashInput): string {
   return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
 }
 
+export interface VideoTimeKnot {
+  readonly shotSec: number;
+  readonly videoSec: number;
+}
+
 export interface VideoTimeMappingResult {
   readonly videoTimeSec: number;
   readonly playbackRate: number;
 }
 
 /**
- * Piecewise-linear monotonic time remapping locking normalized `[0..1]` beats of a generated video clip
- * to resolved spoken `@{anchor}` timestamps (relative to `shotStartSec`).
+ * Resolve monotonic `(shotSec, videoSec)` piecewise-linear synchronization knots shared identically
+ * between live Studio `<video>` playback (`mapShotTimeToVideoTime`) and offline FFmpeg time-warping (`warpVideoClipToShotDuration`).
  */
-export function mapShotTimeToVideoTime(
-  localShotSec: number,
+export function resolveVideoTimeKnots(
   shotDurSec: number,
   videoDurSec: number,
   anchorLocalSecMap: Readonly<Record<string, number>> = {},
   timeAnchors?: readonly ShotVideoTimeAnchor[],
-): VideoTimeMappingResult {
+): VideoTimeKnot[] {
   const safeShotDur = Math.max(0.1, shotDurSec);
   const safeVideoDur = Math.max(0.1, videoDurSec);
-  const t = Math.max(0, Math.min(safeShotDur, localShotSec));
-
-  const knots: Array<{ shotSec: number; videoSec: number }> = [{ shotSec: 0, videoSec: 0 }];
+  const knots: VideoTimeKnot[] = [{ shotSec: 0, videoSec: 0 }];
 
   if (timeAnchors && timeAnchors.length > 0) {
     for (const ta of timeAnchors) {
@@ -86,8 +90,7 @@ export function mapShotTimeToVideoTime(
   knots.push({ shotSec: safeShotDur, videoSec: safeVideoDur });
   knots.sort((a, b) => a.shotSec - b.shotSec);
 
-  // Enforce strict monotonic non-decreasing knots
-  const clean: Array<{ shotSec: number; videoSec: number }> = [knots[0]];
+  const clean: VideoTimeKnot[] = [knots[0]];
   for (let i = 1; i < knots.length; i++) {
     const prev = clean[clean.length - 1];
     const cur = knots[i];
@@ -98,6 +101,24 @@ export function mapShotTimeToVideoTime(
   if (clean[clean.length - 1].shotSec < safeShotDur) {
     clean.push({ shotSec: safeShotDur, videoSec: safeVideoDur });
   }
+  return clean;
+}
+
+/**
+ * Piecewise-linear monotonic time remapping locking normalized `[0..1]` beats of a generated video clip
+ * to resolved spoken `@{anchor}` timestamps (relative to `shotStartSec`).
+ */
+export function mapShotTimeToVideoTime(
+  localShotSec: number,
+  shotDurSec: number,
+  videoDurSec: number,
+  anchorLocalSecMap: Readonly<Record<string, number>> = {},
+  timeAnchors?: readonly ShotVideoTimeAnchor[],
+): VideoTimeMappingResult {
+  const safeShotDur = Math.max(0.1, shotDurSec);
+  const safeVideoDur = Math.max(0.1, videoDurSec);
+  const t = Math.max(0, Math.min(safeShotDur, localShotSec));
+  const clean = resolveVideoTimeKnots(safeShotDur, safeVideoDur, anchorLocalSecMap, timeAnchors);
 
   for (let i = 0; i < clean.length - 1; i++) {
     const a = clean[i];
@@ -116,6 +137,166 @@ export function mapShotTimeToVideoTime(
   return {
     videoTimeSec: Math.min(safeVideoDur, (t / safeShotDur) * safeVideoDur),
     playbackRate: Math.max(0.25, Math.min(2.5, safeVideoDur / safeShotDur)),
+  };
+}
+
+export interface WarpVideoClipOptions {
+  readonly inputVideoPath: string;
+  readonly outputVideoPath: string;
+  readonly shotDurSec: number;
+  /** Optional explicit source clip duration in seconds (probed automatically via `ffprobe` when omitted). */
+  readonly videoDurSec?: number;
+  readonly anchorLocalSecMap?: Readonly<Record<string, number>>;
+  readonly timeAnchors?: readonly ShotVideoTimeAnchor[];
+  readonly width?: number;
+  readonly height?: number;
+  readonly fps?: number;
+  readonly crf?: number;
+  readonly preset?: string;
+  readonly ffmpegPath?: string;
+  readonly ffprobePath?: string;
+}
+
+export interface WarpVideoClipResult {
+  readonly outputVideoPath: string;
+  readonly shotDurSec: number;
+  readonly sourceVideoDurSec: number;
+  readonly knots: readonly VideoTimeKnot[];
+}
+
+function resolveBin(explicit: string | undefined, name: 'ffmpeg' | 'ffprobe'): string {
+  if (explicit) return explicit;
+  const localCandidate = path.join(os.homedir(), '.local', 'bin', name);
+  if (fs.existsSync(localCandidate)) return localCandidate;
+  return name;
+}
+
+function probeClipDurationSec(videoPath: string, ffprobePath?: string): number {
+  const ffprobeBin = resolveBin(ffprobePath, 'ffprobe');
+  const out = execFileSync(
+    ffprobeBin,
+    [
+      '-v',
+      'error',
+      '-show_entries',
+      'format=duration',
+      '-of',
+      'default=noprint_wrappers=1:nokey=1',
+      path.resolve(videoPath),
+    ],
+    { encoding: 'utf8' },
+  ).trim();
+  const dur = Number(out);
+  if (!Number.isFinite(dur) || dur <= 0) {
+    throw new Error(`warpVideoClipToShotDuration: failed to probe duration of ${videoPath}`);
+  }
+  return dur;
+}
+
+/**
+ * Offline deterministic FFmpeg piecewise time-warper (`trim` + `setpts` + `concat`) that remaps a 3D SDF
+ * or B-roll clip onto `shotDurSec` using the exact same `resolveVideoTimeKnots` anchor schedule as the live Web NLE Studio.
+ */
+export function warpVideoClipToShotDuration(options: WarpVideoClipOptions): WarpVideoClipResult {
+  const ffmpegBin = resolveBin(options.ffmpegPath, 'ffmpeg');
+  const inAbs = path.resolve(options.inputVideoPath);
+  const outAbs = path.resolve(options.outputVideoPath);
+  fs.mkdirSync(path.dirname(outAbs), { recursive: true });
+
+  const sourceVideoDurSec =
+    options.videoDurSec ?? probeClipDurationSec(inAbs, options.ffprobePath);
+  const safeShotDur = Math.max(0.1, options.shotDurSec);
+  const w = Math.max(2, Math.round((options.width ?? 1280) / 2) * 2);
+  const h = Math.max(2, Math.round((options.height ?? 720) / 2) * 2);
+  const fps = Math.max(1, Math.round(options.fps ?? 60));
+  const crf = options.crf ?? 18;
+  const preset = options.preset ?? 'veryfast';
+
+  const knots = resolveVideoTimeKnots(
+    safeShotDur,
+    sourceVideoDurSec,
+    options.anchorLocalSecMap,
+    options.timeAnchors,
+  );
+
+  const segCount = Math.max(1, knots.length - 1);
+  const filters: string[] = [];
+  const segLabels: string[] = [];
+  const scaleChain = `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+
+  for (let i = 0; i < segCount; i++) {
+    const a = knots[i];
+    const b = knots[i + 1];
+    const segShot = Math.max(0.02, b.shotSec - a.shotSec);
+    const segVid = Math.max(0, b.videoSec - a.videoSec);
+    const lab = `seg${i}`;
+    segLabels.push(`[${lab}]`);
+
+    if (segVid > 0.015) {
+      const stretch = segShot / segVid;
+      filters.push(
+        `[0:v]trim=start=${a.videoSec.toFixed(4)}:end=${b.videoSec.toFixed(4)},setpts=(PTS-STARTPTS)*${stretch.toFixed(6)},fps=${fps},${scaleChain},format=yuv420p[${lab}]`,
+      );
+    } else {
+      const holdStart = Math.max(0, Math.min(sourceVideoDurSec - 0.02, a.videoSec));
+      filters.push(
+        `[0:v]trim=start=${holdStart.toFixed(4)}:duration=${(2 / fps).toFixed(4)},setpts=PTS-STARTPTS,fps=${fps},${scaleChain},tpad=stop_mode=clone:stop_duration=${(segShot + 0.1).toFixed(4)},trim=duration=${segShot.toFixed(4)},setpts=PTS-STARTPTS,format=yuv420p[${lab}]`,
+      );
+    }
+  }
+
+  const concatPart =
+    segCount > 1
+      ? `${segLabels.join('')}concat=n=${segCount}:v=1:a=0[catv]`
+      : `${segLabels[0]}null[catv]`;
+  filters.push(
+    concatPart,
+    `[catv]tpad=stop_mode=clone:stop_duration=0.5,trim=duration=${safeShotDur.toFixed(4)},setpts=PTS-STARTPTS[outv]`,
+  );
+
+  const tmpOut = `${outAbs}.tmp-${process.pid}.mp4`;
+  try {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-y',
+        '-i',
+        inAbs,
+        '-filter_complex',
+        filters.join(';'),
+        '-map',
+        '[outv]',
+        '-an',
+        '-c:v',
+        'libx264',
+        '-preset',
+        preset,
+        '-crf',
+        String(crf),
+        '-pix_fmt',
+        'yuv420p',
+        '-r',
+        String(fps),
+        '-movflags',
+        '+faststart',
+        tmpOut,
+      ],
+      { stdio: 'ignore' },
+    );
+    fs.renameSync(tmpOut, outAbs);
+  } finally {
+    if (fs.existsSync(tmpOut)) {
+      try {
+        fs.unlinkSync(tmpOut);
+      } catch {}
+    }
+  }
+
+  return {
+    outputVideoPath: outAbs,
+    shotDurSec: safeShotDur,
+    sourceVideoDurSec,
+    knots,
   };
 }
 
