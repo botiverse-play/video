@@ -17,6 +17,7 @@ import type { VideoCutTransition } from '@holtjs/stage/headless';
 import {
   compileVideoScript,
   splitIntoRhythmicSubtitleCues,
+  validateCharacterConsistency,
   validateStoryboardAttention,
   verifyFactLedger,
   verifyVoiceAudioGate,
@@ -501,6 +502,14 @@ export async function runVideoAudioPipeline(
     await emit({ type: 'gate_failed', stage: 'attention_audit', reason, timestamp: nowIso() });
     throw new Error(
       `Storyboard cognitive-load gate failed:\n${attentionReport.issues.map((i) => `  - ${i.message}`).join('\n')}`,
+    );
+  }
+  const characterReport = validateCharacterConsistency(manifest);
+  if (!characterReport.ok) {
+    const reason = characterReport.issues.map((i) => i.message).join('; ');
+    await emit({ type: 'gate_failed', stage: 'attention_audit', reason, timestamp: nowIso() });
+    throw new Error(
+      `Character & modality workflow gate failed:\n${characterReport.issues.map((i) => `  - ${i.message}`).join('\n')}`,
     );
   }
   await emit({

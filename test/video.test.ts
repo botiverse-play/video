@@ -13,6 +13,7 @@ import {
   mapShotTimeToVideoTime,
   promoteImmutableRelease,
   runVideoAudioPipeline,
+  validateCharacterConsistency,
   validateStoryboardAttention,
   verifyFactLedger,
   verifyVoiceAudioGate,
@@ -465,4 +466,68 @@ test('mapShotTimeToVideoTime locks normalized video beats to spoken anchors and 
     await studio.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('v0.4.0: validateCharacterConsistency blocks unanchored T2V character drift and AI diffusion on exact-geometry shots', () => {
+  const badReport = validateCharacterConsistency({
+    characters: [
+      { id: 'astro-sprout', name: 'Astro-Sprout', kind: 'sdf3d-rig', sdfRigId: 'astro-sprout' },
+    ],
+    shots: [
+      {
+        id: 'shot-drift',
+        act: 1,
+        visualMode: 'clean-broll',
+        kind: 'b-roll-callout',
+        characterIds: ['astro-sprout', 'ghost-char'],
+        clauses: ['小宇航员出场'],
+      },
+      {
+        id: 'shot-topology',
+        act: 2,
+        visualMode: 'clean-broll',
+        kind: 'b-roll-callout',
+        requiresExactGeometry: true,
+        clauses: ['拉紧绳圈测试曲面拓扑'],
+      },
+    ],
+  });
+
+  assert.equal(badReport.ok, false);
+  const codes = new Set(badReport.issues.map((i) => i.code));
+  assert.ok(codes.has('UNANCHORED_CHARACTER_T2V'));
+  assert.ok(codes.has('UNKNOWN_CHARACTER_REF'));
+  assert.ok(codes.has('EXACT_GEOMETRY_REQUIRES_STAGE'));
+
+  const goodReport = validateCharacterConsistency({
+    characters: [
+      {
+        id: 'astro-sprout',
+        name: 'Astro-Sprout',
+        kind: 'hybrid',
+        sdfRigId: 'astro-sprout',
+        referenceImages: ['assets/astro-sprout-turnaround.png'],
+      },
+    ],
+    shots: [
+      {
+        id: 'shot-intro',
+        act: 1,
+        visualMode: 'clean-broll',
+        kind: 'b-roll-callout',
+        characterIds: ['astro-sprout'],
+        clauses: ['小宇航员在太空望远镜旁'],
+      },
+      {
+        id: 'shot-03',
+        act: 2,
+        visualMode: 'stage',
+        kind: 'diagram',
+        requiresExactGeometry: true,
+        characterIds: ['astro-sprout'],
+        clauses: ['绕过赤道滑过球顶缩成一点'],
+      },
+    ],
+  });
+  assert.equal(goodReport.ok, true);
 });

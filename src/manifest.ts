@@ -88,6 +88,27 @@ export interface ShotVideoTakeSpec {
   readonly timeAnchors?: readonly ShotVideoTimeAnchor[];
 }
 
+export type CharacterAssetKind = 'sdf3d-rig' | 'r2v-sheet' | 'hybrid';
+
+/**
+ * Canonical recurring character identity locked at the project root so multi-shot pipelines
+ * never drift character appearance across deterministic 3D (`sdf3d-rig`) and AI R2V (`r2v-sheet`) shots.
+ */
+export interface CharacterSpec {
+  /** Stable character identifier (e.g. `'astro-sprout'`). */
+  readonly id: string;
+  /** Display name in storyboards and Studio inspectors. */
+  readonly name: string;
+  /** Asset backing mode (`'sdf3d-rig'`, `'r2v-sheet'`, or `'hybrid'` supporting both). */
+  readonly kind: CharacterAssetKind;
+  /** Canonical deterministic 3D SDF rig identifier when rendered via `@holtjs/video/sdf3d`. */
+  readonly sdfRigId?: string;
+  /** Locked turnaround / reference image URLs or paths auto-injected into AI `R2V` adapters. */
+  readonly referenceImages?: readonly string[];
+  /** Concise visual design note locked across prompts. */
+  readonly visualSummary?: string;
+}
+
 export interface ShotSpec {
   /** Stable shot identifier (e.g. `'shot-01'`). */
   readonly id: string;
@@ -111,6 +132,10 @@ export interface ShotSpec {
   readonly clauses: readonly ShotClauseInput[];
   /** Declarative visual elements audited by `validateStoryboardAttention`. */
   readonly elements?: readonly StoryboardElementSpec[];
+  /** Optional recurring character IDs appearing in this shot (enforced by `validateCharacterConsistency`). */
+  readonly characterIds?: readonly string[];
+  /** Marks strict geometric/topological proof shots that must use deterministic `'stage'` / 3D SDF rendering (`forbids` AI diffusion clipping). */
+  readonly requiresExactGeometry?: boolean;
   /** Optional external B-roll or pre-rendered video asset path/key for `'clean-broll'` / `'document-highlight'`. */
   readonly assetPath?: string;
   /** Optional visual prompt used by async video generation adapters. */
@@ -172,6 +197,7 @@ export interface VideoProjectManifest {
   readonly height?: number;
   readonly fps?: number;
   readonly voiceProfile: VoiceProfileSpec;
+  readonly characters?: readonly CharacterSpec[];
   readonly shots: readonly ShotSpec[];
   readonly factLedger?: FactCheckLedger;
   readonly cognitiveBudget?: CognitiveBudgetOptions;

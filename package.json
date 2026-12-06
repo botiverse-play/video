@@ -1,6 +1,6 @@
 {
   "name": "@holtjs/video",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "packageManager": "pnpm@10.34.9",
   "description": "Deterministic programmable video production pipeline, voice acoustic F0 & 3B1B/Vox cognitive-load gates, content-addressed TTS/subtitle DAG, and live nonlinear Web NLE Studio on top of @holtjs/stage.",

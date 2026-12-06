@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.0 (2026-12-06)
+
+- **Character Identity Lock & Modality Routing Workflow Gate (`CharacterSpec`, `validateCharacterConsistency`)**:
+  - Added `characters: CharacterSpec[]`, `shot.characterIds`, and `shot.requiresExactGeometry` to `VideoProjectManifest`, enforced automatically in `runVideoAudioPipeline` (`UNKNOWN_CHARACTER_REF`, `UNANCHORED_CHARACTER_T2V`, `EXACT_GEOMETRY_REQUIRES_STAGE`) so exact geometric/topological shots route deterministically to `@holtjs/stage/sdf3d` while recurring characters stay locked across shots.
+
 ## 0.3.0 (2026-12-06)
 
 - **Async AI Video Task Adapter & Anchor-Locked Time Warping (`@holtjs/video/video-gen`)**:
