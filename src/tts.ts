@@ -381,3 +381,185 @@ export function createPassthroughWordAligner(): WordAlignerAdapter {
     },
   };
 }
+
+export interface StreamingWsTtsAdapterConfig {
+  /** Stable adapter identifier included in SHA-256 cache keys. */
+  readonly id: string;
+  /** Regional `wss://` endpoint URL (must match the region where the credential was issued). */
+  readonly endpoint: string;
+  /** Authentication token or resolver. */
+  readonly token: string | (() => string | Promise<string>);
+  /** Subprotocol prefix when authenticating via WebSocket subprotocol tuple `[subprotocolPrefix, token]`. */
+  readonly subprotocolPrefix?: string;
+  /** Stream initialization fields (e.g. `{ model, language, audio_format: 'mp3', return_timestamps: true }`). */
+  readonly streamConfig: Readonly<Record<string, unknown>>;
+  /** JSON key inside `streamConfig` carrying the voice identifier (`default = 'voice'`). */
+  readonly voiceField?: string;
+  /** Output format produced by the stream (`default = 'mp3'`). */
+  readonly format?: 'mp3' | 'wav';
+  /** Timeout per shot in milliseconds (`default = 45000`). */
+  readonly timeoutMs?: number;
+}
+
+/**
+ * Generic multiplexed WebSocket streaming TTS adapter that collects base64 audio frames
+ * and extracts native character/word alignment timestamps (`characters` + `character_start_times_seconds`)
+ * in a single round-trip without requiring a separate ASR pass.
+ */
+export function createStreamingWsTtsAdapter(
+  config: StreamingWsTtsAdapterConfig,
+): TtsProviderAdapter {
+  const voiceField = config.voiceField ?? 'voice';
+  const outFormat = config.format ?? 'mp3';
+  const timeoutMs = config.timeoutMs ?? 45000;
+
+  return {
+    id: config.id,
+    async synthesize(req: TtsSynthesizeRequest): Promise<TtsSynthesizeResult> {
+      const token =
+        typeof config.token === 'function' ? await config.token() : config.token;
+      if (!token) {
+        throw new Error(`[${config.id}] Missing authentication token for WebSocket TTS.`);
+      }
+      if (typeof WebSocket === 'undefined') {
+        throw new Error(`[${config.id}] Global WebSocket is unavailable in this runtime.`);
+      }
+
+      const streamId = `s_${req.shotId}_${Date.now()}`;
+      const protocols = config.subprotocolPrefix
+        ? [config.subprotocolPrefix, token]
+        : undefined;
+
+      const { audioBytes, nativeWords } = await new Promise<{
+        audioBytes: Uint8Array;
+        nativeWords: EvidenceWord[];
+      }>((resolve, reject) => {
+        const chunks: Uint8Array[] = [];
+        const words: EvidenceWord[] = [];
+        let settled = false;
+
+        const ws = protocols
+          ? new WebSocket(config.endpoint, protocols)
+          : new WebSocket(config.endpoint);
+
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try {
+            ws.close();
+          } catch {}
+          reject(new Error(`[${config.id}] WebSocket TTS timed out after ${timeoutMs}ms on ${req.shotId}`));
+        }, timeoutMs);
+
+        ws.onopen = () => {
+          ws.send(
+            JSON.stringify({
+              ...config.streamConfig,
+              [voiceField]: req.profile.providerVoiceId,
+              stream_id: streamId,
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              stream_id: streamId,
+              text: req.speechText,
+              text_end: true,
+            }),
+          );
+        };
+
+        ws.onmessage = (ev) => {
+          if (settled) return;
+          try {
+            const msg = JSON.parse(String(ev.data)) as Record<string, any>;
+            if (msg.error_code || msg.error_message) {
+              settled = true;
+              clearTimeout(timer);
+              try {
+                ws.close();
+              } catch {}
+              reject(
+                new Error(
+                  `[${config.id}] WebSocket TTS error (${msg.error_code ?? 'ERR'}): ${msg.error_message ?? JSON.stringify(msg)}`,
+                ),
+              );
+              return;
+            }
+            if (typeof msg.audio === 'string' && msg.audio.length > 0) {
+              chunks.push(new Uint8Array(Buffer.from(msg.audio, 'base64')));
+            }
+            const ts = msg.timestamps;
+            if (
+              ts &&
+              Array.isArray(ts.characters) &&
+              Array.isArray(ts.character_start_times_seconds) &&
+              Array.isArray(ts.character_end_times_seconds)
+            ) {
+              const len = Math.min(
+                ts.characters.length,
+                ts.character_start_times_seconds.length,
+                ts.character_end_times_seconds.length,
+              );
+              for (let i = 0; i < len; i++) {
+                const ch = String(ts.characters[i] ?? '').trim();
+                if (!ch) continue;
+                words.push({
+                  text: ch,
+                  startSec: +Number(ts.character_start_times_seconds[i]).toFixed(3),
+                  endSec: +Number(ts.character_end_times_seconds[i]).toFixed(3),
+                });
+              }
+            }
+            if (msg.audio_end) {
+              settled = true;
+              clearTimeout(timer);
+              try {
+                ws.close();
+              } catch {}
+              let totalLen = 0;
+              for (const c of chunks) totalLen += c.byteLength;
+              const merged = new Uint8Array(totalLen);
+              let off = 0;
+              for (const c of chunks) {
+                merged.set(c, off);
+                off += c.byteLength;
+              }
+              resolve({ audioBytes: merged, nativeWords: words });
+            }
+          } catch (err) {
+            settled = true;
+            clearTimeout(timer);
+            try {
+              ws.close();
+            } catch {}
+            reject(err);
+          }
+        };
+
+        ws.onerror = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `[${config.id}] WebSocket handshake failed on ${config.endpoint} (verify regional endpoint matches credential region).`,
+            ),
+          );
+        };
+      });
+
+      fs.mkdirSync(path.dirname(req.outputPath), { recursive: true });
+      fs.writeFileSync(req.outputPath, audioBytes);
+      const durationSec = measureAudioFileDurationSec(
+        req.outputPath,
+        req.ffprobePath ?? 'ffprobe',
+      );
+      return {
+        audioPath: req.outputPath,
+        durationSec,
+        format: outFormat,
+        nativeWords,
+      };
+    },
+  };
+}

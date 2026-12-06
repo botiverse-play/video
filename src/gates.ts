@@ -427,19 +427,25 @@ export function analyzeAudioFilePitchHz(
   }
 
   const ffmpegBin = options.ffmpegPath ?? 'ffmpeg';
-  const rawBuf = execFileSync(ffmpegBin, [
-    '-v',
-    'error',
-    '-i',
-    audioPath,
-    '-f',
-    's16le',
-    '-ac',
-    '1',
-    '-ar',
-    '16000',
-    '-',
-  ]);
+  const rawBuf = execFileSync(
+    ffmpegBin,
+    [
+      '-v',
+      'error',
+      '-t',
+      '30',
+      '-i',
+      audioPath,
+      '-f',
+      's16le',
+      '-ac',
+      '1',
+      '-ar',
+      '16000',
+      '-',
+    ],
+    { maxBuffer: 64 * 1024 * 1024 },
+  );
   const i16 = new Int16Array(
     rawBuf.buffer,
     rawBuf.byteOffset,
