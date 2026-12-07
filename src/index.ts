@@ -137,3 +137,26 @@ export {
   type PostEncodeVideoQaOptions,
   type PostEncodeVideoQaReport,
 } from './qa.ts';
+
+export {
+  JIANYING_DRAFT_PLACEHOLDER,
+  buildNleProjectFromTimeline,
+  exportFcpxml,
+  exportJianyingDraft,
+  inspectJianyingDraft,
+  relocateJianyingDraft,
+  validateFrameTemplateConfig,
+  type BuildNleFromTimelineOptions,
+  type ExportFcpxmlOptions,
+  type ExportJianyingDraftOptions,
+  type ExportJianyingDraftResult,
+  type FrameTemplateConfig,
+  type FrameTemplateValidationResult,
+  type JianyingDraftInspectionReport,
+  type NleAudioClipSpec,
+  type NleAudioRole,
+  type NleProjectSpec,
+  type NleTextClipSpec,
+  type NleTextSemanticRole,
+  type NleVisualClipSpec,
+} from './nle.ts';

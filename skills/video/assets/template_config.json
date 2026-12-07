@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "profile": "landscape-explainer-1920x1080",
+  "canvas": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 60
+  },
+  "bands": {
+    "topHeight": 148,
+    "bottomStart": 932,
+    "fill": "#0B1120"
+  },
+  "alignment": {
+    "reference": "full_canvas",
+    "centerX": 960,
+    "reserveRightUiRail": false
+  },
+  "title": {
+    "centerX": 960,
+    "anchor": "middle",
+    "baselines": [96],
+    "sizes": [44]
+  },
+  "content": {
+    "x": 96,
+    "y": 148,
+    "width": 1728,
+    "height": 784
+  },
+  "comparison": {
+    "centerX": 960,
+    "columnCenters": [540, 1380]
+  },
+  "captions": {
+    "centerX": 960,
+    "baselines": [1004],
+    "fontSize": 36
+  },
+  "brandMark": {
+    "x": 1640,
+    "y": 980,
+    "width": 184,
+    "height": 42
+  },
+  "typography": {
+    "questionAndCaptions": "Noto Sans, Inter, sans-serif",
+    "observationSubhead": "Instrument Serif, Noto Serif, serif",
+    "tabularNumbers": "Barlow Condensed, Inter, sans-serif",
+    "technicalAndDoi": "IBM Plex Mono, JetBrains Mono, monospace"
+  }
+}

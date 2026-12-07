@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0 (2026-12-07)
+
+- **Non-Destructive Multi-Track NLE Project Exporter (`@holtjs/video/nle`, `src/nle.ts`)**:
+  - **General Scene-to-Timeline Mac Jianying Pro 5.x Draft Compiler & Inspector (`exportJianyingDraft`, `inspectJianyingDraft`, `relocateJianyingDraft`, `buildNleProjectFromTimeline`)**: Compiles variable-shot, variable-duration `@holtjs/video` timelines (`VideoTimelineManifest` or declarative `NleProjectSpec`) into complete editable Jianying draft directories (`draft_content.json`, `draft_info.json`, `draft_meta_info.json`, `Resources/{Video,Motion,Photos,Audio}/`) with microsecond-exact placement, automatic non-overlapping lane packing, native editable text materials (`title`, `subtitle`, `subhead`, `metric`, `doi`, `label`), straight-alpha motion overlay tracks (`has_alpha: true`), decoupled Voiceover/BGM/SFX stem tracks, portable `__HOLT_DRAFT_ROOT__` relocation, and structural integrity verification (`missingMedia`, `overlappingSegments`).
+  - **Standards-Compliant FCPXML v1.10 Exporter (`exportFcpxml`)**: Emits frame-exact rational-time `.fcpxml` timelines for Final Cut Pro, DaVinci Resolve, and Premiere Pro with connected visual & straight-alpha lanes, 4-role `<title>` text elements, and role-tagged (`dialogue`, `music` with dB gain, `effects`) audio stems.
+  - **Series Frame-Band Contract Validator (`validateFrameTemplateConfig`, `FrameTemplateConfig`)**: Mechanically verifies `template_config.json` header, central content stage, two-column comparison centers, caption baselines, and brand-mark bounds before rendering or NLE export.
+- **Four-Gate Video Production Skill (`skills/video/SKILL.md` v2.0.0)**:
+  - Upgraded the reproducible local video SOP with four explicit sign-off gates (① Primary-source Evidence Boundary Package → ② 1:1 continuous prose `script.md` + zero-context fact-check + 5-column beat table → ③ Opening + hardest-segment vertical slice probe + zero-redundancy 4-role typography & shared-baseline persistent comparisons → ④ Broadcast QA + non-destructive Jianying/FCPXML multi-track export + `edit-decisions.md` eye-guidance ledger).
+
 ## 0.5.1 (2026-12-06)
 
 - **Exact `<Display | spoken>` Numeral & Compound Subtitle Timestamp Alignment (`compactEvidenceWordsForAlignment`, `appendRhythmicSubCues`)**:
