@@ -481,7 +481,7 @@ export interface RunVideoAudioPipelineOptions {
   readonly ffprobePath?: string;
   /** Require `manifest.factLedger` to be present (`default = false`; always validated if present). */
   readonly requireFactLedger?: boolean;
-  /** Event hook for live progress reporting (e.g. Raft App status cards / CLI telemetry). */
+  /** Event hook for live progress reporting (e.g. Studio UI / CLI status telemetry). */
   readonly onEvent?: (event: VideoJobEvent) => void | Promise<void>;
 }
 

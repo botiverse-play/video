@@ -24,7 +24,12 @@ Ad-hoc video generation scripts silently fail in predictable ways: a mistyped TT
 | `@holtjs/video/gates` | `compileVideoScript`, `verifyFactLedger`, `analyzePcmPitchHz`, `verifyVoiceAudioGate`, `validateStoryboardAttention` |
 | `@holtjs/video/tts` | `createJsonRestTtsAdapter`, `createDeterministicToneTtsAdapter`, `createPassthroughWordAligner`, `encodeMonoWavPcm16` |
 | `@holtjs/video/pipeline` | `runVideoAudioPipeline`, `computeShotAudioHash`, `promoteImmutableRelease` |
+| `@holtjs/video/cas` | `createLocalMediaCas`, `computeCanonicalHash` |
+| `@holtjs/video/video-gen` | `createAsyncTaskVideoAdapter`, `computeShotVideoHash`, `resolveVideoTimeKnots`, `mapShotTimeToVideoTime`, `warpVideoClipToShotDuration` |
+| `@holtjs/video/qa` | `runPostEncodeVideoQa`, `probeMediaStreamStats`, `measureAudioLoudnessDb`, `renderTimelineContactSheet` |
+| `@holtjs/video/nle` | `buildNleProjectFromTimeline`, `exportJianyingDraft`, `inspectJianyingDraft`, `relocateJianyingDraft`, `exportFcpxml`, `validateFrameTemplateConfig` |
 | `@holtjs/video/workbench` | `exportReviewWorkbench` |
+| `@holtjs/video/studio` | `createVideoStudioServer` |
 
 ## License
 

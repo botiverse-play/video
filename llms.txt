@@ -10,5 +10,6 @@
 - `@holtjs/video/cas`: `createLocalMediaCas`, `computeCanonicalHash`
 - `@holtjs/video/video-gen`: `createAsyncTaskVideoAdapter`, `computeShotVideoHash`, `resolveVideoTimeKnots`, `mapShotTimeToVideoTime`, `warpVideoClipToShotDuration`
 - `@holtjs/video/qa`: `runPostEncodeVideoQa`, `probeMediaStreamStats`, `measureAudioLoudnessDb`, `renderTimelineContactSheet`
+- `@holtjs/video/nle`: `buildNleProjectFromTimeline`, `exportJianyingDraft`, `inspectJianyingDraft`, `relocateJianyingDraft`, `exportFcpxml`, `validateFrameTemplateConfig`
 - `@holtjs/video/workbench`: `exportReviewWorkbench`
 - `@holtjs/video/studio`: `createVideoStudioServer`
